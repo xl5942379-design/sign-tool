@@ -12,10 +12,12 @@
  *   MAX_UPLOAD_MB  单个 IPA 上限，默认 800
  */
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { makeCaptcha } = require('./captcha');
 
 const PORT = Number(process.env.PORT || 3002);
 const ROOT = __dirname;
@@ -26,19 +28,21 @@ const CONF = path.join(DATA, 'config.json');
 const PUBLIC = path.join(ROOT, 'public');
 const ZSIGN = process.env.ZSIGN_BIN || '/usr/local/bin/zsign';
 const MAX_UP = Number(process.env.MAX_UPLOAD_MB || 800) * 1024 * 1024;
+// 服务器地址固定死，所有人都改不了。装到别人手机上也不会因为 Host 不同变成别的地址。
+const PUBLIC_BASE = (process.env.PUBLIC_BASE || 'https://pan.ipa888.top').replace(/\/+$/, '');
 
 fs.mkdirSync(FILES, { recursive: true });
 fs.mkdirSync(CERTS, { recursive: true });
 
 const cfg = {
-  passSalt: '',
-  passHash: '',
-  tokens: [],
+  users: [],          // {id, name, nick, salt, pass, createdAt}
+  tokens: [],         // {token, uid, at}  永久有效，App 关了再开自动登录
   files: [],
   p12Pass: '',
   hasP12: false,
   hasProfile: false,
   profile: null,
+  captchas: {},
 };
 
 function load() {
@@ -46,6 +50,21 @@ function load() {
     if (fs.existsSync(CONF)) Object.assign(cfg, JSON.parse(fs.readFileSync(CONF, 'utf8')));
   } catch (e) {
     console.error('读配置失败：', e.message);
+  }
+  // 旧的单密码版本升级上来：原密码直接变成 admin 账号的密码
+  if (!cfg.users.length && cfg.passHash) {
+    cfg.users.push({
+      id: uid(),
+      name: 'admin',
+      nick: 'admin',
+      salt: cfg.passSalt || crypto.randomBytes(16).toString('hex'),
+      pass: cfg.passHash,
+      createdAt: now(),
+    });
+    delete cfg.passHash;
+    delete cfg.passSalt;
+    save();
+    console.log('已把原来的登录密码迁移成账号 admin');
   }
 }
 
@@ -130,10 +149,57 @@ function cookies(req) {
   return out;
 }
 
+function tokenOf(req) {
+  return cookies(req).sign_token || String(req.headers['x-sign-token'] || '');
+}
+
+function authedUser(req) {
+  const token = tokenOf(req);
+  if (!token) return null;
+  const t = cfg.tokens.find((x) => x.token === token);
+  if (!t || !t.uid) return null;
+  return cfg.users.find((u) => u.id === t.uid) || null;
+}
+
 function authed(req) {
-  const token = cookies(req).sign_token || '';
-  if (!token) return false;
-  return cfg.tokens.some((t) => t.token === token);
+  return !!authedUser(req);
+}
+
+function passOk(user, pass) {
+  if (!user || !user.pass) return false;
+  const a = Buffer.from(hashPass(String(pass), user.salt), 'hex');
+  const b = Buffer.from(String(user.pass), 'hex');
+  return b.length > 0 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function pubUser(u) {
+  return { id: u.id, name: u.name, nick: u.nick || u.name, createdAt: u.createdAt || 0 };
+}
+
+function findUserByName(name) {
+  const n = String(name || '').trim().toLowerCase();
+  if (!n) return null;
+  return cfg.users.find((u) => String(u.name).toLowerCase() === n) || null;
+}
+
+function issueToken(user) {
+  const token = crypto.randomBytes(24).toString('hex');
+  cfg.tokens = cfg.tokens.filter((t) => t.uid);   // 老格式的丢掉，新 token 不过期
+  cfg.tokens.push({ token, uid: user.id, at: now() });
+  save();
+  return token;
+}
+
+function authJson(res, user, extra) {
+  const token = issueToken(user);
+  const body = Buffer.from(JSON.stringify(Object.assign({ ok: true, token, user: pubUser(user) }, extra || {})));
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Set-Cookie': 'sign_token=' + token + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=315360000',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
 }
 
 function baseOf(req) {
@@ -271,7 +337,8 @@ function findFile(id) {
   return cfg.files.find((f) => f.id === id) || null;
 }
 
-function startSign(file) {
+function startSign(file, opts) {
+  opts = opts || {};
   const out = path.join(FILES, file.id + '.signed.ipa');
   const job = {
     id: uid(),
@@ -284,6 +351,13 @@ function startSign(file) {
   jobs.set(job.id, job);
   file.jobId = job.id;
   file.status = 'signing';
+  file.signOpts = {
+    name: String(opts.name || ''),
+    version: String(opts.version || ''),
+    bundleId: String(opts.bundleId || ''),
+    removeProfile: !!opts.removeProfile,
+    icon: !!opts.iconPath,
+  };
   save();
 
   const args = [
@@ -292,8 +366,15 @@ function startSign(file) {
     '-m', path.join(CERTS, 'profile.mobileprovision'),
     '-o', out,
     '-z', '9',
-    file.path,
   ];
+  // 签名配置：改名、改版本、改标识符、换图标、签名后移除描述文件
+  const iconPath = opts.iconPath && fs.existsSync(opts.iconPath) ? opts.iconPath : '';
+  if (opts.name) args.push('-n', String(opts.name).slice(0, 60));
+  if (opts.version) args.push('-r', String(opts.version).slice(0, 24));
+  if (opts.bundleId) args.push('-b', String(opts.bundleId).slice(0, 155));
+  if (iconPath) args.push('-I', iconPath);
+  if (opts.removeProfile) args.push('-R');
+  args.push(file.path);
 
   const child = spawn(ZSIGN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   const append = (d) => {
@@ -328,15 +409,124 @@ function startSign(file) {
       job.log += '\nzsign 退出码 ' + code;
       save();
     }
+    // 图标只是签名时用一次，签完就删掉，省磁盘
+    try { fs.unlinkSync(iconPathOf(file.id)); } catch (e) { /* 没有就算了 */ }
   });
 
   return job;
 }
 
+// ------------------------------------------------------------ 从软件源下载 ipa
+
+function fetchToFile(urlStr, target, onProgress, depth) {
+  depth = depth || 0;
+  return new Promise((resolve, reject) => {
+    if (depth > 5) return reject(new Error('重定向次数太多'));
+    let u;
+    try {
+      u = new URL(urlStr);
+    } catch (e) {
+      return reject(new Error('下载地址不对'));
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+      return reject(new Error('只支持 http / https 地址'));
+    }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.get(u, {
+      timeout: 30000,
+      headers: { 'User-Agent': 'PanguSign/1.0', Accept: '*/*' },
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        const next = new URL(res.headers.location, u).toString();
+        return fetchToFile(next, target, onProgress, depth + 1).then(resolve, reject);
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error('源站返回 ' + res.statusCode));
+      }
+      const total = Number(res.headers['content-length'] || 0);
+      if (total > MAX_UP) {
+        res.destroy();
+        return reject(new Error('这个包超过服务器上限了'));
+      }
+      let got = 0;
+      let failed = false;
+      const ws = fs.createWriteStream(target);
+      res.on('data', (c) => {
+        got += c.length;
+        if (got > MAX_UP && !failed) {
+          failed = true;
+          req.destroy();
+          ws.destroy();
+          reject(new Error('这个包超过服务器上限了'));
+        } else if (onProgress) {
+          onProgress(got, total);
+        }
+      });
+      res.on('error', (e) => { if (!failed) { failed = true; reject(e); } });
+      ws.on('error', (e) => { if (!failed) { failed = true; reject(e); } });
+      ws.on('finish', () => { if (!failed) resolve({ size: got }); });
+      res.pipe(ws);
+    });
+    req.on('timeout', () => req.destroy(new Error('下载超时')));
+    req.on('error', (e) => reject(e));
+  });
+}
+
+function addFile(record) {
+  cfg.files.unshift(record);
+  if (cfg.files.length > 30) {
+    const dropped = cfg.files.slice(30);
+    cfg.files = cfg.files.slice(0, 30);
+    dropped.forEach((f) => {
+      [f.path, f.signedPath, iconPathOf(f.id)].forEach((x) => {
+        if (x) { try { fs.unlinkSync(x); } catch (e) { /* 忽略 */ } }
+      });
+    });
+  }
+  save();
+}
+
+function iconPathOf(id) {
+  return path.join(FILES, id + '.icon.png');
+}
+
+// 签名配置：应用名称、版本号、标识符、图标、签名后移除描述文件
+async function readSignOpts(req, file, preBody) {
+  let body = preBody;
+  if (!body) {
+    try {
+      body = await readJson(req);
+    } catch (e) {
+      body = {};
+    }
+  }
+  const opts = {
+    name: String(body.name || '').trim().slice(0, 60),
+    version: String(body.version || '').trim().slice(0, 24),
+    bundleId: String(body.bundleId || '').trim().slice(0, 155),
+    removeProfile: !!body.removeProfile,
+    iconPath: '',
+  };
+  if (opts.version && !/^[0-9][0-9.]{0,20}$/.test(opts.version)) opts.version = '';
+  if (opts.bundleId && !/^[A-Za-z0-9._-]+$/.test(opts.bundleId)) opts.bundleId = '';
+  const icon = String(body.icon || '');
+  if (icon.length > 200 && icon.length < 9 * 1024 * 1024) {
+    const buf = Buffer.from(icon, 'base64');
+    if (buf.length > 100 && buf[0] === 0x89 && buf.slice(1, 4).toString('ascii') === 'PNG') {
+      const p = iconPathOf(file.id);
+      fs.writeFileSync(p, buf);
+      opts.iconPath = p;
+    }
+  }
+  return opts;
+}
+
 // ------------------------------------------------------------ manifest / 安装页
 
 function manifestFor(req, file) {
-  const base = baseOf(req);
+  const base = PUBLIC_BASE;
   const info = file.info || {};
   const title = info.CFBundleDisplayName || info.CFBundleName || file.name.replace(/\.ipa$/i, '');
   const bundle = info.CFBundleIdentifier || 'com.unknown.app';
@@ -375,7 +565,7 @@ function manifestFor(req, file) {
 }
 
 function installHtml(req, file) {
-  const base = baseOf(req);
+  const base = PUBLIC_BASE;
   const https = base.startsWith('https://');
   const manifest = base + '/manifest/' + file.id + '.plist';
   const itms = 'itms-services://?action=download-manifest&url=' + encodeURIComponent(manifest);
@@ -437,26 +627,69 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // ---- 登录
+    // ---- 图形验证码（注册用，和玄谈同一个算法）
+    if (req.method === 'GET' && p === '/api/captcha') {
+      const id = uid();
+      const { code, png } = makeCaptcha();
+      cfg.captchas[id] = { code, exp: now() + 3 * 60 * 1000 };
+      Object.keys(cfg.captchas).forEach((k) => {
+        if (!cfg.captchas[k] || cfg.captchas[k].exp < now()) delete cfg.captchas[k];
+      });
+      save();
+      return sendJson(res, 200, { id, image: png.toString('base64') });
+    }
+
+    // ---- 登录（账号 + 密码）
     if (req.method === 'POST' && p === '/api/login') {
       const body = await readJson(req);
+      const user = findUserByName(body.username || body.name || '');
+      if (!user || !passOk(user, body.password)) {
+        return sendJson(res, 400, { error: '账号或密码不对' });
+      }
+      return authJson(res, user);
+    }
+
+    // ---- 注册：条件和玄谈一样，3-20 位账号、密码至少 6 位、图形验证码
+    if (req.method === 'POST' && p === '/api/register') {
+      const body = await readJson(req);
+      const uname = String(body.username || '').trim();
       const pass = String(body.password || '');
-      const hash = crypto.scryptSync(pass, cfg.passSalt, 32).toString('hex');
-      const a = Buffer.from(hash, 'hex');
-      const b = Buffer.from(cfg.passHash || '', 'hex');
-      const ok = b.length === a.length && crypto.timingSafeEqual(a, b);
-      if (!ok) return sendJson(res, 400, { error: '密码不对' });
-      const token = crypto.randomBytes(24).toString('hex');
-      cfg.tokens = cfg.tokens.filter((t) => now() - t.at < 30 * 86400000);
-      cfg.tokens.push({ token, at: now() });
+      const nick = String(body.nickname || '').trim() || uname;
+      const cap = cfg.captchas[body.captchaId];
+      if (!cap || cap.exp < now()) {
+        if (body.captchaId) delete cfg.captchas[body.captchaId];
+        save();
+        return sendJson(res, 400, { error: '验证码过期了，点一下图片换一张' });
+      }
+      if (String(body.captcha || '').trim() !== cap.code) {
+        return sendJson(res, 400, { error: '验证码不对' });
+      }
+      if (!/^[a-zA-Z0-9_]{3,20}$/.test(uname)) {
+        return sendJson(res, 400, { error: '账号要 3-20 位，只能用字母、数字、下划线' });
+      }
+      if (pass.length < 6) return sendJson(res, 400, { error: '密码至少 6 位' });
+      if (nick.length > 12) return sendJson(res, 400, { error: '昵称最多 12 个字' });
+      if (findUserByName(uname)) return sendJson(res, 400, { error: '这个账号已经被注册了' });
+      delete cfg.captchas[body.captchaId];
+      const salt = crypto.randomBytes(16).toString('hex');
+      const user = {
+        id: uid(),
+        name: uname,
+        nick,
+        salt,
+        pass: hashPass(pass, salt),
+        createdAt: now(),
+      };
+      cfg.users.push(user);
       save();
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Set-Cookie': 'sign_token=' + token + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000',
-        'Cache-Control': 'no-store',
-      });
-      res.end(JSON.stringify({ ok: true }));
-      return;
+      return authJson(res, user);
+    }
+
+    // ---- 当前账号：App 一启动就问一句，能答上就是登录状态
+    if (req.method === 'GET' && p === '/api/me') {
+      const user = authedUser(req);
+      if (!user) return sendJson(res, 401, { error: '请先登录' });
+      return sendJson(res, 200, { ok: true, user: pubUser(user) });
     }
 
     if (req.method === 'POST' && p === '/api/logout') {
@@ -493,8 +726,9 @@ const server = http.createServer(async (req, res) => {
           profile: cfg.profile || null,
         },
         zsign: { ok: zOk, path: ZSIGN, version: zVersion },
-        base: baseOf(req),
-        https: baseOf(req).startsWith('https://'),
+        base: PUBLIC_BASE,
+        https: PUBLIC_BASE.startsWith('https://'),
+        user: pubUser(authedUser(req) || { id: '', name: '', nick: '' }),
         files: cfg.files.map((f) => ({
           id: f.id,
           name: f.name,
@@ -502,9 +736,12 @@ const server = http.createServer(async (req, res) => {
           sizeText: fmtSize(f.size),
           signedSizeText: f.signedSize ? fmtSize(f.signedSize) : '',
           status: f.status || 'uploaded',
+          progress: f.progress || 0,
+          error: f.error || '',
           createdAt: f.createdAt,
           info: f.info || {},
           jobId: f.jobId || '',
+          signOpts: f.signOpts || null,
         })),
       });
     }
@@ -560,17 +797,7 @@ const server = http.createServer(async (req, res) => {
         status: 'uploaded',
         createdAt: now(),
       };
-      cfg.files.unshift(record);
-      if (cfg.files.length > 30) {
-        const dropped = cfg.files.slice(30);
-        cfg.files = cfg.files.slice(0, 30);
-        dropped.forEach((f) => {
-          [f.path, f.signedPath].forEach((x) => {
-            if (x) { try { fs.unlinkSync(x); } catch (e) { /* 忽略 */ } }
-          });
-        });
-      }
-      save();
+      addFile(record);
       const info = await ipaInfo(target);
       record.info = info;
       save();
@@ -586,8 +813,52 @@ const server = http.createServer(async (req, res) => {
       if (!zsignPresent()) return sendJson(res, 400, { error: '服务器上没找到 zsign，先跑一遍安装脚本' });
       const running = [...jobs.values()].find((j) => j.fileId === id && j.status === 'signing');
       if (running) return sendJson(res, 200, { ok: true, jobId: running.id });
-      const job = startSign(file);
+      const opts = await readSignOpts(req, file);
+      const job = startSign(file, opts);
       return sendJson(res, 200, { ok: true, jobId: job.id });
+    }
+
+    // ---- 从软件源地址直接下包再签（大包不用先下到手机上）
+    if (req.method === 'POST' && p === '/api/signurl') {
+      const body = await readJson(req);
+      const src = String(body.url || '').trim();
+      if (!/^https?:\/\//i.test(src)) return sendJson(res, 400, { error: '下载地址要以 http:// 或 https:// 开头' });
+      if (!cfg.hasP12 || !cfg.hasProfile) return sendJson(res, 400, { error: '先把证书和描述文件传上来' });
+      if (!zsignPresent()) return sendJson(res, 400, { error: '服务器上没找到 zsign，先跑一遍安装脚本' });
+      const id = uid();
+      const target = path.join(FILES, id + '.ipa');
+      const guess = String(body.fileName || '').trim() || decodeURIComponent(src.split('/').pop() || 'app.ipa');
+      const record = {
+        id,
+        name: (/\.ipa$/i.test(guess) ? guess : guess + '.ipa').replace(/[\\/]/g, '_').slice(0, 120),
+        size: 0,
+        path: target,
+        status: 'downloading',
+        progress: 0,
+        createdAt: now(),
+        fromUrl: src,
+      };
+      const opts = await readSignOpts(req, record, body);
+      addFile(record);
+      fetchToFile(src, target, (got, total) => {
+        record.size = got;
+        record.progress = total ? Math.min(99, Math.round(got / total * 100)) : 0;
+      }).then(async (r) => {
+        record.size = r.size;
+        record.progress = 100;
+        const info = await ipaInfo(target);
+        record.info = info;
+        if (!opts.name && info.CFBundleDisplayName) record.info.CFBundleDisplayName = info.CFBundleDisplayName;
+        record.status = 'uploaded';
+        save();
+        startSign(record, opts);
+      }).catch((e) => {
+        record.status = 'failed';
+        record.error = e.message || '下载失败';
+        try { fs.unlinkSync(target); } catch (x) { /* 忽略 */ }
+        save();
+      });
+      return sendJson(res, 200, { ok: true, id, status: 'downloading' });
     }
 
     if (req.method === 'GET' && p.startsWith('/api/jobs/')) {
@@ -597,12 +868,21 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { id: job.id, status: job.status, log: job.log });
     }
 
-    if (req.method === 'DELETE' && p.startsWith('/api/files/')) {
-      const id = p.slice('/api/files/'.length);
+    // ---- 删除：要再输一次登录密码
+    if ((req.method === 'DELETE' && p.startsWith('/api/files/')) ||
+        (req.method === 'POST' && p.startsWith('/api/delete/'))) {
+      const id = req.method === 'DELETE'
+        ? p.slice('/api/files/'.length)
+        : p.slice('/api/delete/'.length);
+      const body = await readJson(req);
+      const user = authedUser(req);
+      if (!user) return sendJson(res, 401, { error: '请先登录' });
+      const pw = String(body.password || url.searchParams.get('password') || '');
+      if (!passOk(user, pw)) return sendJson(res, 403, { error: '密码不对，删不了' });
       const idx = cfg.files.findIndex((f) => f.id === id);
       if (idx < 0) return sendJson(res, 404, { error: '文件不存在' });
       const f = cfg.files[idx];
-      [f.path, f.signedPath].forEach((x) => {
+      [f.path, f.signedPath, iconPathOf(f.id)].forEach((x) => {
         if (x) { try { fs.unlinkSync(x); } catch (e) { /* 忽略 */ } }
       });
       cfg.files.splice(idx, 1);
@@ -661,13 +941,20 @@ const server = http.createServer(async (req, res) => {
 
 load();
 
-if (!cfg.passHash) {
+if (!cfg.users.length) {
   const pass = process.env.SIGN_PASS || crypto.randomBytes(6).toString('hex');
-  cfg.passSalt = crypto.randomBytes(16).toString('hex');
-  cfg.passHash = hashPass(pass, cfg.passSalt);
+  const salt = crypto.randomBytes(16).toString('hex');
+  cfg.users.push({
+    id: uid(),
+    name: 'admin',
+    nick: '管理员',
+    salt,
+    pass: hashPass(pass, salt),
+    createdAt: now(),
+  });
   save();
   fs.writeFileSync(path.join(DATA, '首次密码.txt'), pass + '\n', { mode: 0o600 });
-  console.log('已生成登录密码：' + pass);
+  console.log('已创建管理员账号 admin，密码：' + pass);
   console.log('（也写在 ' + path.join(DATA, '首次密码.txt') + '）');
 }
 
