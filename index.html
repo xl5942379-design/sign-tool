@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0b0a09">
+<title>盘古签名</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    background: #0b0a09; color: #f2ede3;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", system-ui, sans-serif;
+    font-size: 15px; line-height: 1.5;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; padding: 22px 16px 40px; }
+  .brand { font-size: 27px; font-weight: 700; letter-spacing: 2px;
+    background: linear-gradient(180deg, #e8c477, #a8823a);
+    -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .brand-sm { font-size: 19px; font-weight: 700; letter-spacing: 1.5px;
+    background: linear-gradient(180deg, #e8c477, #a8823a);
+    -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .sub { color: #8c8478; font-size: 12px; }
+  .card { background: #151310; border: 1px solid #2a2620; border-radius: 16px;
+    padding: 16px; margin-top: 14px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .title { font-size: 12px; font-weight: 600; color: #8c8478; letter-spacing: .5px; }
+  input[type=text], input[type=password], input[type=file] {
+    width: 100%; padding: 13px 13px; font-size: 15px; color: #f2ede3;
+    background: #0f0d0b; border: 1px solid #332d24; border-radius: 10px; outline: none;
+    font-family: inherit;
+  }
+  input[type=text]:focus, input[type=password]:focus { border-color: #c9a24d; }
+  input[type=file] { padding: 10px; font-size: 12px; color: #8c8478; }
+  input[type=file]::file-selector-button {
+    margin-right: 10px; padding: 8px 12px; border-radius: 8px; border: 1px solid #332d24;
+    background: #1c1915; color: #f2ede3; font-size: 12px; font-family: inherit;
+  }
+  button { font-family: inherit; cursor: pointer; border: 0; }
+  .btn { display: block; width: 100%; padding: 14px; font-size: 16px; font-weight: 600;
+    color: #191410; border-radius: 12px;
+    background: linear-gradient(180deg, #eccd8b, #c9a24d); }
+  .btn:active { opacity: .85; }
+  .btn[disabled] { opacity: .45; }
+  .ghost { padding: 10px 14px; font-size: 13px; font-weight: 500; color: #f2ede3;
+    background: #1c1915; border: 1px solid #2a2620; border-radius: 10px; }
+  .ghost.sm { padding: 7px 11px; font-size: 12px; }
+  .danger { color: #e06a62; border-color: #402925; }
+  .link { color: #d9b257; text-decoration: none; font-size: 13px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .chip { font-size: 11px; padding: 4px 9px; border-radius: 999px;
+    color: #d9b257; background: rgba(217,178,87,.13); }
+  .chip.green { color: #4db87a; background: rgba(77,184,122,.13); }
+  .chip.red { color: #e06a62; background: rgba(224,106,98,.13); }
+  .chip.gray { color: #8c8478; background: rgba(140,132,120,.12); }
+  .file { display: flex; gap: 12px; align-items: center; padding: 12px;
+    background: #151310; border: 1px solid #2a2620; border-radius: 14px; margin-top: 10px; }
+  .icon { width: 42px; height: 42px; flex: none; border-radius: 10px; background: #1c1915;
+    display: flex; align-items: center; justify-content: center; font-size: 18px; }
+  .grow { flex: 1; min-width: 0; }
+  .name { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { font-size: 11px; color: #8c8478; margin-top: 2px; }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 9px; }
+  .warn { margin-top: 12px; padding: 11px 13px; border-radius: 10px; font-size: 12px;
+    line-height: 1.6; color: #f0d9a8; background: rgba(200,160,70,.10);
+    border: 1px solid rgba(200,160,70,.28); }
+  .err { margin-top: 12px; padding: 11px 13px; border-radius: 10px; font-size: 13px;
+    color: #f0b4ae; background: rgba(180,60,50,.12); border: 1px solid rgba(180,60,50,.3); }
+  .ok { color: #4db87a; }
+  .bar { height: 6px; border-radius: 999px; background: #1c1915; overflow: hidden; margin-top: 10px; }
+  .bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #c9a24d, #eccd8b); transition: width .2s; }
+  .hide { display: none !important; }
+  pre.log { margin: 10px 0 0; padding: 10px; max-height: 190px; overflow: auto;
+    background: #0b0a09; border: 1px solid #26221c; border-radius: 8px;
+    font-size: 11px; color: #a89c88; white-space: pre-wrap; word-break: break-all; }
+  .spinner { display: inline-block; width: 13px; height: 13px; border-radius: 50%;
+    border: 2px solid rgba(25,20,16,.3); border-top-color: #191410;
+    animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 6px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .login-wrap { min-height: 100vh; display: flex; flex-direction: column; justify-content: center; }
+</style>
+</head>
+<body>
+
+<!-- 登录 -->
+<div id="login" class="wrap login-wrap hide">
+  <div class="brand">盘古签名</div>
+  <div class="sub" style="margin-top:8px">给自己签 App · 传上去，签好，装上</div>
+  <div class="card">
+    <div class="title">登录密码</div>
+    <div style="margin-top:8px"><input id="pass" type="password" placeholder="安装时生成的密码" autocomplete="current-password"></div>
+    <div id="loginErr" class="err hide"></div>
+    <div style="margin-top:14px"><button id="loginBtn" class="btn">登录</button></div>
+  </div>
+  <div class="sub" style="margin-top:14px;text-align:center">密码存在服务器的 /opt/sign/data/首次密码.txt</div>
+</div>
+
+<!-- 主界面 -->
+<div id="app" class="wrap hide">
+  <div class="row" style="margin-bottom:4px">
+    <div>
+      <div class="brand-sm">盘古签名</div>
+      <div class="sub">自用 · 只在你的服务器上算</div>
+    </div>
+    <button id="logoutBtn" class="ghost sm">退出</button>
+  </div>
+
+  <div id="banners"></div>
+
+  <!-- 证书 -->
+  <div class="card">
+    <div class="row">
+      <div class="title">证书</div>
+      <div id="certState" class="chip gray">未上传</div>
+    </div>
+    <div id="certInfo" class="hide">
+      <div id="certDetail" style="margin-top:10px;font-size:13px"></div>
+      <div id="certChips" class="chips"></div>
+      <div class="actions">
+        <button id="changeCert" class="ghost sm">更换证书</button>
+        <button id="clearCert" class="ghost sm danger">清除</button>
+      </div>
+    </div>
+    <div id="certForm">
+      <div style="margin-top:10px"><input id="p12file" type="file" accept=".p12,.pfx"></div>
+      <div style="margin-top:8px"><input id="p12pass" type="password" placeholder="p12 密码（导出时设的那个）"></div>
+      <div style="margin-top:8px"><input id="proffile" type="file" accept=".mobileprovision,.provisionprofile"></div>
+      <div style="margin-top:10px"><button id="saveCert" class="btn">上传证书</button></div>
+      <div class="sub" style="margin-top:8px">p12 和描述文件只存在这台服务器上，权限 600，只有 root 能读。</div>
+    </div>
+  </div>
+
+  <!-- 上传 -->
+  <div class="card">
+    <div class="row">
+      <div class="title">签名</div>
+      <div class="sub">单个 IPA 最大 800 MB</div>
+    </div>
+    <div style="margin-top:10px"><input id="ipafile" type="file" accept=".ipa"></div>
+    <div class="bar"><i id="upBar"></i></div>
+    <div id="upText" class="sub" style="margin-top:6px">选一个 IPA，传上来就能签。</div>
+    <div style="margin-top:10px"><button id="upBtn" class="btn">上传并签名</button></div>
+  </div>
+
+  <!-- 文件 -->
+  <div class="title" style="margin:18px 0 2px 4px">最近的文件</div>
+  <div id="files"></div>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var state = null;
+  var polling = {};
+
+  function show(el, yes) { el.classList.toggle('hide', !yes); }
+
+  function api(path, opts) {
+    opts = opts || {};
+    opts.headers = opts.headers || {};
+    if (opts.json !== undefined) {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(opts.json);
+      opts.method = opts.method || 'POST';
+    }
+    opts.credentials = 'same-origin';
+    return fetch(path, opts).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+        return d;
+      });
+    });
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function errBox(target, msg) {
+    var d = document.createElement('div');
+    d.className = 'err';
+    d.textContent = msg;
+    target.innerHTML = '';
+    target.appendChild(d);
+  }
+
+  // ---------------------------------------------------------- 登录
+
+  function showLogin() {
+    show($('login'), true);
+    show($('app'), false);
+  }
+
+  function showApp() {
+    show($('login'), false);
+    show($('app'), true);
+    loadState();
+  }
+
+  $('loginBtn').onclick = function () {
+    var pass = $('pass').value;
+    if (!pass) return;
+    $('loginBtn').disabled = true;
+    $('loginBtn').innerHTML = '<span class="spinner"></span>登录中';
+    api('/api/login', { json: { password: pass } }).then(function () {
+      $('loginBtn').disabled = false;
+      $('loginBtn').textContent = '登录';
+      show($('loginErr'), false);
+      showApp();
+    }).catch(function (e) {
+      $('loginBtn').disabled = false;
+      $('loginBtn').textContent = '登录';
+      $('loginErr').textContent = e.message;
+      show($('loginErr'), true);
+    });
+  };
+  $('pass').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') $('loginBtn').click();
+  });
+
+  $('logoutBtn').onclick = function () {
+    api('/api/logout', { method: 'POST' }).then(showLogin).catch(showLogin);
+  };
+
+  // ---------------------------------------------------------- 状态
+
+  function loadState() {
+    return api('/api/state').then(function (s) {
+      state = s;
+      renderBanners(s);
+      renderCert(s);
+      renderFiles(s.files || []);
+      (s.files || []).forEach(function (f) {
+        if (f.status === 'signing' && f.jobId && !polling[f.jobId]) pollJob(f.jobId, f.id);
+      });
+    }).catch(function (e) {
+      if (e.message.indexOf('登录') >= 0) showLogin();
+    });
+  }
+
+  function renderBanners(s) {
+    var box = $('banners');
+    box.innerHTML = '';
+    if (!s.zsign.ok) {
+      box.innerHTML = '<div class="err">服务器上没找到 zsign（' + esc(s.zsign.path) + '），签名会失败。先跑一遍安装脚本。</div>';
+    }
+    if (!s.https) {
+      box.innerHTML += '<div class="warn">现在用的是 http，签名、下载都正常，但「安装到这台手机」需要 https 才能用。等域名和证书配好后，从 https 打开这个页面就行。</div>';
+    }
+    if (s.cert.hasProfile && s.cert.profile) {
+      var p = s.cert.profile;
+      if (!p.allDevices && (!p.devices || p.devices.length === 0)) {
+        box.innerHTML += '<div class="warn">这份描述文件没有登记设备，签出来的包只能装到描述文件里列出的手机。';
+      }
+    }
+  }
+
+  function renderCert(s) {
+    var has = s.cert.hasP12 && s.cert.hasProfile;
+    $('certState').textContent = has ? '已就绪' : '未上传';
+    $('certState').className = 'chip ' + (has ? 'green' : 'gray');
+    show($('certInfo'), has);
+    show($('certForm'), !has);
+    if (!has) return;
+
+    var p = s.cert.profile || {};
+    $('certDetail').innerHTML =
+      '<div>' + esc(p.name || '（没读到名字）') + '</div>' +
+      '<div class="sub" style="margin-top:2px">' + esc(p.team || '') + (p.appId ? ' · ' + esc(p.appId) : '') + '</div>';
+
+    var chips = [];
+    if (p.expire) chips.push('<span class="chip">到期 ' + esc(p.expire) + '</span>');
+    if (p.allDevices) chips.push('<span class="chip green">企业证书 · 不限设备</span>');
+    else if (p.devices && p.devices.length) chips.push('<span class="chip">已登记 ' + p.devices.length + ' 台设备</span>');
+    else chips.push('<span class="chip red">没有登记设备</span>');
+    $('certChips').innerHTML = chips.join('');
+  }
+
+  $('changeCert').onclick = function () {
+    show($('certInfo'), false);
+    show($('certForm'), true);
+    $('certState').textContent = '待替换';
+  };
+  $('clearCert').onclick = function () {
+    if (!confirm('清除证书？之后要重新上传才能签名。')) return;
+    api('/api/cert', { json: { clear: true } }).then(loadState);
+  };
+
+  function readFileBase64(input) {
+    return new Promise(function (resolve, reject) {
+      var f = input.files && input.files[0];
+      if (!f) return reject(new Error('还没选文件'));
+      var r = new FileReader();
+      r.onload = function () {
+        var s = String(r.result);
+        resolve({ b64: s.slice(s.indexOf(',') + 1), name: f.name });
+      };
+      r.onerror = function () { reject(new Error('读取文件失败')); };
+      r.readAsDataURL(f);
+    });
+  }
+
+  $('saveCert').onclick = function () {
+    var btn = $('saveCert');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span>上传中';
+    Promise.all([readFileBase64($('p12file')), readFileBase64($('proffile'))]).then(function (arr) {
+      return api('/api/cert', { json: {
+        p12: arr[0].b64,
+        p12pass: $('p12pass').value,
+        profile: arr[1].b64
+      } });
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = '上传证书';
+      $('p12pass').value = '';
+      loadState();
+    }).catch(function (e) {
+      btn.disabled = false;
+      btn.textContent = '上传证书';
+      alert(e.message);
+    });
+  };
+
+  // ---------------------------------------------------------- 上传 + 签名
+
+  $('upBtn').onclick = function () {
+    var f = $('ipafile').files && $('ipafile').files[0];
+    if (!f) return alert('先选一个 IPA 文件');
+    if (!/\.ipa$/i.test(f.name)) return alert('要选 .ipa 文件');
+    if (!state || !state.cert.hasP12) return alert('先把证书传上来');
+
+    var btn = $('upBtn');
+    btn.disabled = true;
+    $('upBar').style.width = '0%';
+
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload?name=' + encodeURIComponent(f.name));
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.upload.onprogress = function (e) {
+      if (!e.lengthComputable) return;
+      var pct = Math.round(e.loaded / e.total * 100);
+      $('upBar').style.width = pct + '%';
+      $('upText').textContent = '上传中 ' + pct + '% · ' + (e.loaded / 1048576).toFixed(1) + ' / ' + (e.total / 1048576).toFixed(1) + ' MB';
+    };
+    xhr.onload = function () {
+      var d = {};
+      try { d = JSON.parse(xhr.responseText); } catch (err) {}
+      if (xhr.status >= 400) {
+        btn.disabled = false;
+        $('upText').textContent = '上传失败：' + (d.error || xhr.status);
+        return;
+      }
+      $('upBar').style.width = '100%';
+      $('upText').textContent = '上传完成，开始签名…';
+      $('ipafile').value = '';
+      startSign(d.id, function () {
+        btn.disabled = false;
+        $('upText').textContent = '选一个 IPA，传上来就能签。';
+        $('upBar').style.width = '0%';
+        loadState();
+      });
+    };
+    xhr.onerror = function () {
+      btn.disabled = false;
+      $('upText').textContent = '上传失败，检查网络再试';
+    };
+    xhr.send(f);
+  };
+
+  function startSign(id, done) {
+    api('/api/sign/' + id, { method: 'POST' }).then(function (r) {
+      pollJob(r.jobId, id, done);
+      if (state) state.files = state.files || [];
+      renderFiles(state.files);
+    }).catch(function (e) {
+      alert(e.message);
+      if (done) done();
+    });
+  }
+
+  function pollJob(jobId, fileId, done) {
+    polling[jobId] = true;
+    var tick = function () {
+      api('/api/jobs/' + jobId).then(function (j) {
+        if (j.status === 'signing') {
+          markSigning(fileId);
+          setTimeout(tick, 1500);
+          return;
+        }
+        delete polling[jobId];
+        if (j.status === 'failed') {
+          var box = document.getElementById('log-' + fileId);
+          if (box) {
+            box.classList.remove('hide');
+            box.textContent = j.log || '签名失败，没有输出';
+          }
+        }
+        loadState();
+        if (done) done();
+      }).catch(function () {
+        delete polling[jobId];
+        if (done) done();
+      });
+    };
+    setTimeout(tick, 1200);
+  }
+
+  function markSigning(fileId) {
+    var el = document.getElementById('st-' + fileId);
+    if (el) {
+      el.textContent = '签名中';
+      el.className = 'chip';
+    }
+  }
+
+  // ---------------------------------------------------------- 文件列表
+
+  function statusChip(f) {
+    if (f.status === 'signing') return '<span class="chip">签名中…</span>';
+    if (f.status === 'failed') return '<span class="chip red">签名失败</span>';
+    if (f.status === 'done') return '<span class="chip green">已签名</span>';
+    return '<span class="chip gray">待签名</span>';
+  }
+
+  function renderFiles(files) {
+    var box = $('files');
+    if (!files || !files.length) {
+      box.innerHTML = '<div class="card" style="text-align:center;color:#8c8478;font-size:13px;padding:26px">还没有文件，先传一个 IPA 上来。</div>';
+      return;
+    }
+    box.innerHTML = files.map(function (f) {
+      var info = f.info || {};
+      var title = info.CFBundleDisplayName || info.CFBundleName || f.name;
+      var ver = info.CFBundleShortVersionString || '';
+      var bundle = info.CFBundleIdentifier || '';
+      var tail = [f.sizeText, ver ? 'v' + ver : '', bundle].filter(Boolean).join(' · ');
+      var actions = '';
+      if (f.status === 'uploaded' || f.status === 'failed') {
+        actions += '<button class="ghost sm" onclick="__sign(\'' + f.id + '\')">签名</button>';
+      }
+      if (f.status === 'done') {
+        actions += '<a class="ghost sm" style="text-decoration:none" href="/i/' + f.id + '">安装</a>';
+        actions += '<a class="ghost sm" style="text-decoration:none" href="/dl/' + f.id + '.ipa">下载</a>';
+      }
+      actions += '<button class="ghost sm" onclick="__del(\'' + f.id + '\')">删除</button>';
+      return '<div class="file">' +
+        '<div class="icon">📦</div>' +
+        '<div class="grow">' +
+          '<div class="name">' + esc(title) + '</div>' +
+          '<div class="meta">' + esc(tail) + '</div>' +
+          '<div class="actions"><span id="st-' + f.id + '">' + statusChip(f) + '</span>' + actions + '</div>' +
+          '<pre id="log-' + f.id + '" class="log ' + (f.status === 'failed' ? '' : 'hide') + '"></pre>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+  }
+
+  window.__sign = function (id) {
+    startSign(id, function () { loadState(); });
+  };
+  window.__del = function (id) {
+    if (!confirm('删除这个文件？签好的包也会一起删掉。')) return;
+    api('/api/files/' + id, { method: 'DELETE' }).then(loadState);
+  };
+
+  // ---------------------------------------------------------- 启动
+
+  api('/api/state').then(function () { showApp(); }).catch(function () { showLogin(); });
+})();
+</script>
+</body>
+</html>

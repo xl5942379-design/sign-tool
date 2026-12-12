@@ -1,0 +1,676 @@
+'use strict';
+/**
+ * 盘古签名 · 自用 iOS 签名服务
+ *
+ * 纯 Node 实现，没有第三方依赖。签名靠服务器上的 zsign。
+ *   node server.js
+ *
+ * 环境变量：
+ *   PORT           监听端口，默认 3002
+ *   SIGN_PASS      第一次启动时的登录密码（不给就随机生成，写在 data/首次密码.txt）
+ *   ZSIGN_BIN      zsign 路径，默认 /usr/local/bin/zsign
+ *   MAX_UPLOAD_MB  单个 IPA 上限，默认 800
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+
+const PORT = Number(process.env.PORT || 3002);
+const ROOT = __dirname;
+const DATA = path.join(ROOT, 'data');
+const FILES = path.join(DATA, 'files');
+const CERTS = path.join(DATA, 'certs');
+const CONF = path.join(DATA, 'config.json');
+const PUBLIC = path.join(ROOT, 'public');
+const ZSIGN = process.env.ZSIGN_BIN || '/usr/local/bin/zsign';
+const MAX_UP = Number(process.env.MAX_UPLOAD_MB || 800) * 1024 * 1024;
+
+fs.mkdirSync(FILES, { recursive: true });
+fs.mkdirSync(CERTS, { recursive: true });
+
+const cfg = {
+  passSalt: '',
+  passHash: '',
+  tokens: [],
+  files: [],
+  p12Pass: '',
+  hasP12: false,
+  hasProfile: false,
+  profile: null,
+};
+
+function load() {
+  try {
+    if (fs.existsSync(CONF)) Object.assign(cfg, JSON.parse(fs.readFileSync(CONF, 'utf8')));
+  } catch (e) {
+    console.error('读配置失败：', e.message);
+  }
+}
+
+function save() {
+  try {
+    fs.writeFileSync(CONF, JSON.stringify(cfg));
+    fs.chmodSync(CONF, 0o600);
+  } catch (e) {
+    console.error('写配置失败：', e.message);
+  }
+}
+
+function hashPass(pass, salt) {
+  return crypto.scryptSync(pass, salt, 32).toString('hex');
+}
+
+function now() {
+  return Date.now();
+}
+
+function uid() {
+  return crypto.randomBytes(8).toString('hex');
+}
+
+// ------------------------------------------------------------ HTTP 小工具
+
+function sendJson(res, status, obj) {
+  const body = Buffer.from(JSON.stringify(obj));
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function sendHtml(res, status, html) {
+  const body = Buffer.from(html, 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function readRaw(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) {
+        reject(new Error('too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const raw = await readRaw(req, 8 * 1024 * 1024);
+  if (!raw.length) return {};
+  try {
+    return JSON.parse(raw.toString('utf8'));
+  } catch (e) {
+    return {};
+  }
+}
+
+function cookies(req) {
+  const out = {};
+  String(req.headers.cookie || '').split(';').forEach((part) => {
+    const i = part.indexOf('=');
+    if (i < 0) return;
+    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
+
+function authed(req) {
+  const token = cookies(req).sign_token || '';
+  if (!token) return false;
+  return cfg.tokens.some((t) => t.token === token);
+}
+
+function baseOf(req) {
+  const host = req.headers['x-forwarded-host'] || req.headers.host || '';
+  const fwd = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const proto = fwd || (req.socket && req.socket.encrypted ? 'https' : 'http');
+  return host ? proto + '://' + host : '';
+}
+
+function fmtSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+));
+
+// ------------------------------------------------------------ python3 小工具
+
+function run(cmd, args, timeoutMs = 60000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      if (!done) {
+        try { child.kill('SIGKILL'); } catch (e) { /* 忽略 */ }
+      }
+    }, timeoutMs);
+
+    child.stdout.on('data', (d) => { out += d.toString(); });
+    child.stderr.on('data', (d) => { err += d.toString(); });
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      if (!done) { done = true; resolve({ code: -1, out, err: e.message }); }
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (!done) { done = true; resolve({ code, out, err }); }
+    });
+  });
+}
+
+const IPA_INFO_PY = `
+import sys, zipfile, plistlib, json
+try:
+    z = zipfile.ZipFile(sys.argv[1])
+    names = z.namelist()
+    cand = [n for n in names if n.startswith('Payload/') and n.endswith('.app/Info.plist') and n.count('/') == 2]
+    if not cand:
+        print('{}')
+        sys.exit(0)
+    info = plistlib.loads(z.read(cand[0]))
+    keys = ['CFBundleIdentifier', 'CFBundleShortVersionString', 'CFBundleVersion',
+            'CFBundleDisplayName', 'CFBundleName', 'MinimumOSVersion']
+    out = {}
+    for k in keys:
+        v = info.get(k)
+        if v is not None:
+            out[k] = v
+    out['app'] = cand[0].split('/')[1]
+    print(json.dumps(out, default=str))
+except Exception as e:
+    print('{}')
+`;
+
+const PROFILE_PY = `
+import sys, plistlib, json
+try:
+    raw = open(sys.argv[1], 'rb').read()
+    i = raw.find(b'<?xml')
+    j = raw.rfind(b'</plist>')
+    if i < 0 or j < 0:
+        print('{}')
+        sys.exit(0)
+    d = plistlib.loads(raw[i:j + 8])
+    ent = d.get('Entitlements') or {}
+    out = {
+        'name': d.get('Name') or '',
+        'team': d.get('TeamName') or '',
+        'appId': ent.get('application-identifier') or '',
+        'teams': d.get('TeamIdentifier') or [],
+        'devices': d.get('ProvisionedDevices') or [],
+        'allDevices': bool(d.get('ProvisionsAllDevices')),
+        'expire': '',
+    }
+    exp = d.get('ExpirationDate')
+    if exp is not None:
+        try:
+            out['expire'] = exp.strftime('%Y-%m-%d')
+        except Exception:
+            out['expire'] = str(exp)
+    print(json.dumps(out, default=str))
+except Exception as e:
+    print('{}')
+`;
+
+async function ipaInfo(file) {
+  const r = await run('python3', ['-c', IPA_INFO_PY, file], 30000);
+  try {
+    return JSON.parse(r.out.trim() || '{}');
+  } catch (e) {
+    return {};
+  }
+}
+
+async function profileInfo(file) {
+  const r = await run('python3', ['-c', PROFILE_PY, file], 20000);
+  try {
+    return JSON.parse(r.out.trim() || '{}');
+  } catch (e) {
+    return {};
+  }
+}
+
+// ------------------------------------------------------------ 签名
+
+const jobs = new Map();
+
+function zsignPresent() {
+  try {
+    fs.accessSync(ZSIGN, fs.constants.X_OK);
+    return true;
+  } catch (e) {
+    // 有些文件系统不给 X_OK 判断，能读到就当它存在
+    return fs.existsSync(ZSIGN);
+  }
+}
+
+function findFile(id) {
+  return cfg.files.find((f) => f.id === id) || null;
+}
+
+function startSign(file) {
+  const out = path.join(FILES, file.id + '.signed.ipa');
+  const job = {
+    id: uid(),
+    fileId: file.id,
+    status: 'signing',
+    log: '',
+    startedAt: now(),
+    outPath: out,
+  };
+  jobs.set(job.id, job);
+  file.jobId = job.id;
+  file.status = 'signing';
+  save();
+
+  const args = [
+    '-k', path.join(CERTS, 'cert.p12'),
+    '-p', cfg.p12Pass,
+    '-m', path.join(CERTS, 'profile.mobileprovision'),
+    '-o', out,
+    '-z', '9',
+    file.path,
+  ];
+
+  const child = spawn(ZSIGN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const append = (d) => {
+    job.log = (job.log + d.toString()).slice(-8000);
+  };
+  child.stdout.on('data', append);
+  child.stderr.on('data', append);
+
+  child.on('error', (e) => {
+    job.status = 'failed';
+    job.log += '\n启动 zsign 失败：' + e.message;
+    file.status = 'failed';
+    save();
+  });
+
+  child.on('close', async (code) => {
+    if (job.status === 'failed') return;
+    if (code === 0 && fs.existsSync(out)) {
+      const st = fs.statSync(out);
+      job.status = 'done';
+      job.size = st.size;
+      file.status = 'done';
+      file.signedPath = out;
+      file.signedSize = st.size;
+      file.signedAt = now();
+      const info = await ipaInfo(out);
+      file.info = info;
+      save();
+    } else {
+      job.status = 'failed';
+      file.status = 'failed';
+      job.log += '\nzsign 退出码 ' + code;
+      save();
+    }
+  });
+
+  return job;
+}
+
+// ------------------------------------------------------------ manifest / 安装页
+
+function manifestFor(req, file) {
+  const base = baseOf(req);
+  const info = file.info || {};
+  const title = info.CFBundleDisplayName || info.CFBundleName || file.name.replace(/\.ipa$/i, '');
+  const bundle = info.CFBundleIdentifier || 'com.unknown.app';
+  const version = info.CFBundleShortVersionString || info.CFBundleVersion || '1.0';
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>items</key>
+  <array>
+    <dict>
+      <key>assets</key>
+      <array>
+        <dict>
+          <key>kind</key>
+          <string>software-package</string>
+          <key>url</key>
+          <string>${base}/dl/${file.id}.ipa</string>
+        </dict>
+      </array>
+      <key>metadata</key>
+      <dict>
+        <key>bundle-identifier</key>
+        <string>${esc(bundle)}</string>
+        <key>bundle-version</key>
+        <string>${esc(version)}</string>
+        <key>kind</key>
+        <string>software</string>
+        <key>title</key>
+        <string>${esc(title)}</string>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>`;
+}
+
+function installHtml(req, file) {
+  const base = baseOf(req);
+  const https = base.startsWith('https://');
+  const manifest = base + '/manifest/' + file.id + '.plist';
+  const itms = 'itms-services://?action=download-manifest&url=' + encodeURIComponent(manifest);
+  const info = file.info || {};
+  const title = info.CFBundleDisplayName || info.CFBundleName || file.name;
+  const bundle = info.CFBundleIdentifier || '';
+  const version = info.CFBundleShortVersionString || '';
+  const devices = (cfg.profile && cfg.profile.devices) || [];
+  const warns = [];
+  if (!https) warns.push('这个地址是 http，iOS 不接受 http 的 OTA 安装。换成 https 再点安装，或者用下面的下载按钮把包存下来。');
+  if (cfg.profile && !cfg.profile.allDevices && devices.length === 0) {
+    warns.push('当前描述文件里没有登记设备，装到任何手机上都会失败。');
+  }
+
+  return `<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>安装 ${esc(title)}</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:#0b0a09;color:#f2ede3;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;
+    display:flex;align-items:center;justify-content:center;padding:24px 18px}
+  .card{width:100%;max-width:420px;background:#151310;border:1px solid #2a2620;border-radius:18px;padding:24px 20px}
+  .brand{font-size:20px;font-weight:700;letter-spacing:2px;
+    background:linear-gradient(180deg,#e8c477,#a8823a);-webkit-background-clip:text;background-clip:text;color:transparent}
+  h1{font-size:17px;margin:16px 0 6px;font-weight:600;word-break:break-all}
+  .sub{color:#8c8478;font-size:12px;word-break:break-all}
+  a.btn,button{display:block;width:100%;text-align:center;text-decoration:none;margin-top:16px;
+    padding:15px;font-size:16px;font-weight:600;color:#191410;
+    background:linear-gradient(180deg,#eccd8b,#c9a24d);border:0;border-radius:12px}
+  a.ghost{background:#1c1915;color:#f2ede3;border:1px solid #2a2620;font-weight:500}
+  .warn{margin-top:14px;padding:11px 13px;border-radius:10px;font-size:12px;line-height:1.6;
+    color:#f0d9a8;background:rgba(200,160,70,.10);border:1px solid rgba(200,160,70,.28)}
+</style></head>
+<body><div class="card">
+  <div class="brand">盘古签名</div>
+  <h1>${esc(title)}</h1>
+  <div class="sub">${esc(bundle)}${version ? ' · ' + esc(version) : ''} · ${esc(fmtSize(file.signedSize || file.size))}</div>
+  ${warns.map((w) => `<div class="warn">${esc(w)}</div>`).join('')}
+  <a class="btn" href="${esc(itms)}">安装到这台手机</a>
+  <a class="btn ghost" href="${esc(base)}/dl/${file.id}.ipa">下载已签名的 IPA</a>
+  <div class="sub" style="margin-top:16px">安装后如果提示“不受信任的开发者”，去 设置 → 通用 → VPN与设备管理 里信任这个证书。</div>
+</div></body></html>`;
+}
+
+// ------------------------------------------------------------ 路由
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const p = url.pathname;
+
+  try {
+    if (p === '/' || p === '/index.html') {
+      const html = fs.readFileSync(path.join(PUBLIC, 'index.html'));
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': html.length, 'Cache-Control': 'no-store' });
+      res.end(html);
+      return;
+    }
+
+    // ---- 登录
+    if (req.method === 'POST' && p === '/api/login') {
+      const body = await readJson(req);
+      const pass = String(body.password || '');
+      const hash = crypto.scryptSync(pass, cfg.passSalt, 32).toString('hex');
+      const a = Buffer.from(hash, 'hex');
+      const b = Buffer.from(cfg.passHash || '', 'hex');
+      const ok = b.length === a.length && crypto.timingSafeEqual(a, b);
+      if (!ok) return sendJson(res, 400, { error: '密码不对' });
+      const token = crypto.randomBytes(24).toString('hex');
+      cfg.tokens = cfg.tokens.filter((t) => now() - t.at < 30 * 86400000);
+      cfg.tokens.push({ token, at: now() });
+      save();
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Set-Cookie': 'sign_token=' + token + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === 'POST' && p === '/api/logout') {
+      const token = cookies(req).sign_token || '';
+      cfg.tokens = cfg.tokens.filter((t) => t.token !== token);
+      save();
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'sign_token=; Path=/; Max-Age=0' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    // ---- 以下都要登录
+    if (!authed(req)) {
+      if (p.startsWith('/api/')) return sendJson(res, 401, { error: '请先登录' });
+      if (p.startsWith('/manifest/') || p.startsWith('/dl/')) {
+        return sendJson(res, 401, { error: '请先登录' });
+      }
+      return sendJson(res, 404, { error: '没有这个页面' });
+    }
+
+    if (req.method === 'GET' && p === '/api/state') {
+      const zOk = zsignPresent();
+      let zVersion = '';
+      if (zOk) {
+        const r = await run(ZSIGN, ['--version'], 5000);
+        zVersion = ((r.out || '') + (r.err || '')).split('\n')[0].trim().slice(0, 80);
+      }
+      return sendJson(res, 200, {
+        cert: {
+          hasP12: cfg.hasP12,
+          hasProfile: cfg.hasProfile,
+          profile: cfg.profile || null,
+        },
+        zsign: { ok: zOk, path: ZSIGN, version: zVersion },
+        base: baseOf(req),
+        https: baseOf(req).startsWith('https://'),
+        files: cfg.files.map((f) => ({
+          id: f.id,
+          name: f.name,
+          size: f.size,
+          sizeText: fmtSize(f.size),
+          signedSizeText: f.signedSize ? fmtSize(f.signedSize) : '',
+          status: f.status || 'uploaded',
+          createdAt: f.createdAt,
+          info: f.info || {},
+          jobId: f.jobId || '',
+        })),
+      });
+    }
+
+    // ---- 上传证书
+    if (req.method === 'POST' && p === '/api/cert') {
+      const body = await readJson(req);
+      if (body.p12 && body.profile) {
+        const p12 = Buffer.from(String(body.p12), 'base64');
+        const prof = Buffer.from(String(body.profile), 'base64');
+        if (!p12.length || p12.length > 4 * 1024 * 1024) return sendJson(res, 400, { error: '证书文件不对' });
+        if (!prof.length || prof.length > 4 * 1024 * 1024) return sendJson(res, 400, { error: '描述文件不对' });
+        fs.writeFileSync(path.join(CERTS, 'cert.p12'), p12);
+        fs.chmodSync(path.join(CERTS, 'cert.p12'), 0o600);
+        fs.writeFileSync(path.join(CERTS, 'profile.mobileprovision'), prof);
+        fs.chmodSync(path.join(CERTS, 'profile.mobileprovision'), 0o600);
+        cfg.hasP12 = true;
+        cfg.hasProfile = true;
+        cfg.p12Pass = String(body.p12pass || '');
+        const info = await profileInfo(path.join(CERTS, 'profile.mobileprovision'));
+        cfg.profile = info;
+        save();
+        return sendJson(res, 200, { ok: true, profile: info });
+      }
+      if (body.clear) {
+        cfg.hasP12 = false;
+        cfg.hasProfile = false;
+        cfg.p12Pass = '';
+        cfg.profile = null;
+        ['cert.p12', 'profile.mobileprovision'].forEach((n) => {
+          try { fs.unlinkSync(path.join(CERTS, n)); } catch (e) { /* 没有就算了 */ }
+        });
+        save();
+        return sendJson(res, 200, { ok: true });
+      }
+      return sendJson(res, 400, { error: '要同时传 p12 和描述文件' });
+    }
+
+    // ---- 上传 IPA（原始二进制）
+    if (req.method === 'POST' && p === '/api/upload') {
+      const name = String(url.searchParams.get('name') || 'app.ipa');
+      if (!/\.ipa$/i.test(name)) return sendJson(res, 400, { error: '只收 .ipa 文件' });
+      const raw = await readRaw(req, MAX_UP);
+      if (!raw.length) return sendJson(res, 400, { error: '没有收到文件' });
+      const id = uid();
+      const target = path.join(FILES, id + '.ipa');
+      fs.writeFileSync(target, raw);
+      const record = {
+        id,
+        name: name.replace(/[\\/]/g, '_').slice(0, 120),
+        size: raw.length,
+        path: target,
+        status: 'uploaded',
+        createdAt: now(),
+      };
+      cfg.files.unshift(record);
+      if (cfg.files.length > 30) {
+        const dropped = cfg.files.slice(30);
+        cfg.files = cfg.files.slice(0, 30);
+        dropped.forEach((f) => {
+          [f.path, f.signedPath].forEach((x) => {
+            if (x) { try { fs.unlinkSync(x); } catch (e) { /* 忽略 */ } }
+          });
+        });
+      }
+      save();
+      const info = await ipaInfo(target);
+      record.info = info;
+      save();
+      return sendJson(res, 200, { ok: true, id, info });
+    }
+
+    // ---- 签名
+    if (req.method === 'POST' && p.startsWith('/api/sign/')) {
+      const id = p.slice('/api/sign/'.length);
+      const file = findFile(id);
+      if (!file) return sendJson(res, 404, { error: '文件不存在' });
+      if (!cfg.hasP12 || !cfg.hasProfile) return sendJson(res, 400, { error: '先把证书和描述文件传上来' });
+      if (!zsignPresent()) return sendJson(res, 400, { error: '服务器上没找到 zsign，先跑一遍安装脚本' });
+      const running = [...jobs.values()].find((j) => j.fileId === id && j.status === 'signing');
+      if (running) return sendJson(res, 200, { ok: true, jobId: running.id });
+      const job = startSign(file);
+      return sendJson(res, 200, { ok: true, jobId: job.id });
+    }
+
+    if (req.method === 'GET' && p.startsWith('/api/jobs/')) {
+      const id = p.slice('/api/jobs/'.length);
+      const job = jobs.get(id);
+      if (!job) return sendJson(res, 404, { error: '任务不存在' });
+      return sendJson(res, 200, { id: job.id, status: job.status, log: job.log });
+    }
+
+    if (req.method === 'DELETE' && p.startsWith('/api/files/')) {
+      const id = p.slice('/api/files/'.length);
+      const idx = cfg.files.findIndex((f) => f.id === id);
+      if (idx < 0) return sendJson(res, 404, { error: '文件不存在' });
+      const f = cfg.files[idx];
+      [f.path, f.signedPath].forEach((x) => {
+        if (x) { try { fs.unlinkSync(x); } catch (e) { /* 忽略 */ } }
+      });
+      cfg.files.splice(idx, 1);
+      save();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- 下载签好的包
+    if (req.method === 'GET' && p.startsWith('/dl/')) {
+      const raw = p.slice(4).replace(/\.ipa$/i, '');
+      const file = findFile(raw);
+      if (!file || !file.signedPath || !fs.existsSync(file.signedPath)) {
+        return sendJson(res, 404, { error: '还没有签好的包' });
+      }
+      const stat = fs.statSync(file.signedPath);
+      const outName = file.name.replace(/\.ipa$/i, '') + '-signed.ipa';
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': stat.size,
+        'Content-Disposition': "attachment; filename=\"signed.ipa\"; filename*=UTF-8''" + encodeURIComponent(outName),
+        'Cache-Control': 'no-store',
+      });
+      fs.createReadStream(file.signedPath).pipe(res);
+      return;
+    }
+
+    if (req.method === 'GET' && p.startsWith('/manifest/')) {
+      const id = p.slice('/manifest/'.length).replace(/\.plist$/i, '');
+      const file = findFile(id);
+      if (!file || !file.signedPath) return sendJson(res, 404, { error: '还没有签好的包' });
+      const body = Buffer.from(manifestFor(req, file), 'utf8');
+      res.writeHead(200, {
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(body);
+      return;
+    }
+
+    if (req.method === 'GET' && p.startsWith('/i/')) {
+      const id = p.slice(3).replace(/\/+$/, '');
+      const file = findFile(id);
+      if (!file || !file.signedPath) return sendJson(res, 404, { error: '还没有签好的包' });
+      return sendHtml(res, 200, installHtml(req, file));
+    }
+
+    return sendJson(res, 404, { error: '没有这个接口' });
+  } catch (e) {
+    console.error('请求出错：', req.method, p, e.message);
+    sendJson(res, 500, { error: e.message === 'too large' ? '文件太大了' : '服务器内部错误' });
+  }
+});
+
+// ------------------------------------------------------------ 启动
+
+load();
+
+if (!cfg.passHash) {
+  const pass = process.env.SIGN_PASS || crypto.randomBytes(6).toString('hex');
+  cfg.passSalt = crypto.randomBytes(16).toString('hex');
+  cfg.passHash = hashPass(pass, cfg.passSalt);
+  save();
+  fs.writeFileSync(path.join(DATA, '首次密码.txt'), pass + '\n', { mode: 0o600 });
+  console.log('已生成登录密码：' + pass);
+  console.log('（也写在 ' + path.join(DATA, '首次密码.txt') + '）');
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  console.log('盘古签名已启动：http://0.0.0.0:' + PORT);
+  console.log('数据目录：' + DATA);
+  console.log('zsign：' + ZSIGN + (zsignPresent() ? '（已找到）' : '（没找到，装完再试）'));
+});
