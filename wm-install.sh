@@ -187,7 +187,6 @@ find "$APP_DIR" -type d -exec chmod 755 {} \;
 find "$APP_DIR" -type f -exec chmod 644 {} \;
 chmod -R 775 "$APP_DIR/storage"
 rm -f "$APP_DIR/storage/installed.lock"
-chmod -R 755 "$APP_DIR/storage" 2>/dev/null || true
 
 say "重启服务"
 systemctl restart "php${PHP_VER}-fpm"
@@ -199,11 +198,14 @@ if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: a
 fi
 
 say "初始化数据库（导入表 + 建管理员）"
-curl -fsS -m 90 "http://127.0.0.1/migrate.php" -o /tmp/migrate.html || true
-if grep -q "已创建默认管理员\|管理员" /tmp/migrate.html 2>/dev/null; then
-  echo "已创建管理员 admin / admin123"
+curl -fsS -m 120 "http://127.0.0.1/migrate.php" -o /tmp/migrate.html || true
+if [ -f "$APP_DIR/storage/installed.lock" ]; then
+  echo "数据库导入完成，管理员 admin / admin123"
 else
-  echo "迁移页没直接返回管理员信息，下面再核对一次"
+  echo "数据库好像没导进去，下面是迁移页返回的内容："
+  head -c 600 /tmp/migrate.html 2>/dev/null || true
+  echo
+  echo "手动再跑一次：curl 'http://127.0.0.1/migrate.php'"
 fi
 
 say "自检"
