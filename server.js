@@ -468,12 +468,14 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // ---- 安装链路必须公开：iOS 的 installd 自己去取 manifest 和 ipa，
+    //      不会带上 App / Safari 的 cookie，带上登录态它就只能拿到 401。
+    //      安全性靠 id 本身的随机性（16 位 hex），不靠 cookie。
+    const otaPath = p.startsWith('/manifest/') || p.startsWith('/dl/') || p.startsWith('/i/');
+
     // ---- 以下都要登录
-    if (!authed(req)) {
+    if (!otaPath && !authed(req)) {
       if (p.startsWith('/api/')) return sendJson(res, 401, { error: '请先登录' });
-      if (p.startsWith('/manifest/') || p.startsWith('/dl/')) {
-        return sendJson(res, 401, { error: '请先登录' });
-      }
       return sendJson(res, 404, { error: '没有这个页面' });
     }
 
