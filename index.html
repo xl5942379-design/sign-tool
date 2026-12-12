@@ -88,12 +88,13 @@
   <div class="brand">盘古签名</div>
   <div class="sub" style="margin-top:8px">给自己签 App · 传上去，签好，装上</div>
   <div class="card">
-    <div class="title">登录密码</div>
-    <div style="margin-top:8px"><input id="pass" type="password" placeholder="安装时生成的密码" autocomplete="current-password"></div>
+    <div class="title">登录</div>
+    <div style="margin-top:8px"><input id="user" type="text" placeholder="账号" autocomplete="username" value="admin"></div>
+    <div style="margin-top:10px"><input id="pass" type="password" placeholder="密码" autocomplete="current-password"></div>
     <div id="loginErr" class="err hide"></div>
     <div style="margin-top:14px"><button id="loginBtn" class="btn">登录</button></div>
   </div>
-  <div class="sub" style="margin-top:14px;text-align:center">密码存在服务器的 /opt/sign/data/首次密码.txt</div>
+  <div class="sub" style="margin-top:14px;text-align:center">没账号的话在 App 里注册；初始账号 admin，密码在服务器的 /opt/sign/data/首次密码.txt</div>
 </div>
 
 <!-- 主界面 -->
@@ -202,10 +203,11 @@
 
   $('loginBtn').onclick = function () {
     var pass = $('pass').value;
+    var user = ($('user').value || '').trim();
     if (!pass) return;
     $('loginBtn').disabled = true;
     $('loginBtn').innerHTML = '<span class="spinner"></span>登录中';
-    api('/api/login', { json: { password: pass } }).then(function () {
+    api('/api/login', { json: { username: user, password: pass } }).then(function () {
       $('loginBtn').disabled = false;
       $('loginBtn').textContent = '登录';
       show($('loginErr'), false);
@@ -464,7 +466,10 @@
   };
   window.__del = function (id) {
     if (!confirm('删除这个文件？签好的包也会一起删掉。')) return;
-    api('/api/files/' + id, { method: 'DELETE' }).then(loadState);
+    var pw = prompt('再输一次登录密码：');
+    if (!pw) return;
+    api('/api/delete/' + id, { method: 'POST', json: { password: pw } }).then(loadState)
+      .catch(function (e) { alert(e.message); });
   };
 
   // ---------------------------------------------------------- 启动

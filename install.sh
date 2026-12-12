@@ -85,6 +85,7 @@ say "4/6 下载程序到 $APP_DIR"
 mkdir -p "$APP_DIR/data/files" "$APP_DIR/data/certs" "$APP_DIR/public"
 curl -fL --retry 3 "$RAW_BASE/server.js" -o "$APP_DIR/server.js" || die "server.js 下载失败，检查网络"
 curl -fL --retry 3 "$RAW_BASE/index.html" -o "$APP_DIR/public/index.html" || die "index.html 下载失败，检查网络"
+curl -fL --retry 3 "$RAW_BASE/captcha.js" -o "$APP_DIR/captcha.js" || die "captcha.js 下载失败，检查网络"
 chown -R root:root "$APP_DIR"
 chmod 700 "$APP_DIR/data"
 chmod 600 "$APP_DIR/data/config.json" 2>/dev/null || true
