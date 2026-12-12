@@ -22,7 +22,7 @@ SRC_DIR="$(pwd)"
 say "1/6 装系统依赖"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq || true
-apt-get install -y -qq curl tar make g++ libssl-dev zlib1g-dev nginx >/dev/null 2>&1 || \
+apt-get install -y -qq curl tar make g++ pkg-config libssl-dev zlib1g-dev nginx >/dev/null 2>&1 || \
   die "装依赖失败，先跑 apt-get update 再试"
 
 say "2/6 检查 Node.js"
@@ -60,13 +60,23 @@ else
     || die "zsign 源码下载失败（GitHub 有时很慢，重跑一次）"
   mkdir -p /tmp/zsign-src
   tar -xzf /tmp/zsign.tgz -C /tmp/zsign-src --strip-components=1
-  cd /tmp/zsign-src
+  [ -f /tmp/zsign-src/build/linux/Makefile ] || die "zsign 源码结构不对（没找到 build/linux/Makefile）"
+  cd /tmp/zsign-src/build/linux
   make -j2 >/tmp/zsign-build.log 2>&1 || {
-    echo "---- 编译输出（最后 25 行）----"
-    tail -25 /tmp/zsign-build.log
+    echo "---- 编译输出（最后 30 行）----"
+    tail -30 /tmp/zsign-build.log
     die "zsign 编译失败，把上面的输出发我"
   }
-  install -m 755 zsign /usr/local/bin/zsign
+  BUILT=""
+  for cand in /tmp/zsign-src/bin/zsign /tmp/zsign-src/build/linux/zsign; do
+    if [ -x "$cand" ]; then BUILT="$cand"; break; fi
+  done
+  [ -n "$BUILT" ] || {
+    echo "---- 编译输出（最后 30 行）----"
+    tail -30 /tmp/zsign-build.log
+    die "make 跑完了但没找到 zsign 可执行文件"
+  }
+  install -m 755 "$BUILT" /usr/local/bin/zsign
   cd "$SRC_DIR"
   echo "zsign 已装：$(/usr/local/bin/zsign --version 2>&1 | head -1)"
 fi
