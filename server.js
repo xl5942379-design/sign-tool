@@ -24,6 +24,7 @@ const ROOT = __dirname;
 const DATA = path.join(ROOT, 'data');
 const FILES = path.join(DATA, 'files');
 const CERTS = path.join(DATA, 'certs');
+const REPO_DIR = path.join(DATA, 'repo');   // 软件源里的 ipa 和图标
 const CONF = path.join(DATA, 'config.json');
 const PUBLIC = path.join(ROOT, 'public');
 const ZSIGN = process.env.ZSIGN_BIN || '/usr/local/bin/zsign';
@@ -33,6 +34,7 @@ const PUBLIC_BASE = (process.env.PUBLIC_BASE || 'https://pan.ipa888.top').replac
 
 fs.mkdirSync(FILES, { recursive: true });
 fs.mkdirSync(CERTS, { recursive: true });
+fs.mkdirSync(REPO_DIR, { recursive: true });
 
 const cfg = {
   users: [],          // {id, name, nick, salt, pass, createdAt}
@@ -43,6 +45,7 @@ const cfg = {
   hasProfile: false,
   profile: null,
   captchas: {},
+  repo: null,   // 软件源：{ name, apps: [], codes: [] }
 };
 
 function load() {
@@ -443,7 +446,11 @@ function fetchToFile(urlStr, target, onProgress, depth) {
       }
       if (res.statusCode !== 200) {
         res.resume();
-        return reject(new Error('源站返回 ' + res.statusCode));
+        const code = res.statusCode;
+        const msg = code === 403 ? '没有下载权限（解锁码不对或次数用完了）'
+          : code === 404 ? '源站找不到这个文件'
+          : '源站返回 ' + code;
+        return reject(new Error(msg));
       }
       const total = Number(res.headers['content-length'] || 0);
       if (total > MAX_UP) {
@@ -613,6 +620,114 @@ function installHtml(req, file) {
 </div></body></html>`;
 }
 
+// ------------------------------------------------------------ 软件源（带解锁码）
+
+const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function repo() {
+  if (!cfg.repo || typeof cfg.repo !== 'object') cfg.repo = { name: '盘古源', apps: [], codes: [] };
+  if (!Array.isArray(cfg.repo.apps)) cfg.repo.apps = [];
+  if (!Array.isArray(cfg.repo.codes)) cfg.repo.codes = [];
+  return cfg.repo;
+}
+
+function newCode(n) {
+  let s = '';
+  for (let i = 0; i < n; i++) s += CODE_CHARS[crypto.randomInt(CODE_CHARS.length)];
+  return s;
+}
+
+function groupCode(s) {
+  return String(s).replace(/(.{4})(?=.)/g, '$1-');
+}
+
+function normCode(s) {
+  return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function findCode(text) {
+  const n = normCode(text);
+  if (!n) return null;
+  return repo().codes.find((c) => c.code === n) || null;
+}
+
+function codeUsable(c) {
+  if (!c) return { ok: false, why: '解锁码不对' };
+  if (c.enabled === false) return { ok: false, why: '这个解锁码被停用了' };
+  if (c.expire && now() > c.expire) return { ok: false, why: '这个解锁码过期了' };
+  if (c.maxDownloads > 0 && (c.downloads || 0) >= c.maxDownloads) {
+    return { ok: false, why: '这个解锁码已经用完了' };
+  }
+  return { ok: true };
+}
+
+function repoAppFind(id) {
+  if (!/^[0-9a-f]{8,32}$/.test(String(id || ''))) return null;
+  return repo().apps.find((a) => a.id === id) || null;
+}
+
+function repoJsonPayload() {
+  const r = repo();
+  return {
+    name: r.name || '盘古源',
+    identifier: 'com.pangu.repo',
+    subtitle: '盘古签名 · 私有源',
+    apps: r.apps.map((a) => ({
+      name: a.name,
+      bundleIdentifier: a.bundleId || '',
+      version: a.version || '1.0',
+      size: a.size || 0,
+      iconURL: a.hasIcon ? PUBLIC_BASE + '/repo/icon/' + a.id + '.png' : '',
+      downloadURL: PUBLIC_BASE + '/repo/dl/' + a.id + '.ipa',
+      unlockRequired: !!a.requireCode,
+      developerName: r.name || '盘古源',
+      subtitle: a.subtitle || '',
+    })),
+  };
+}
+
+// 读包信息，顺手把 App 图标抠出来存成 png
+const IPA_META_PY = `
+import sys, zipfile, plistlib, json
+src, icon_out = sys.argv[1], sys.argv[2]
+out = {}
+try:
+    z = zipfile.ZipFile(src)
+    names = z.namelist()
+    app = None
+    for n in names:
+        if n.startswith('Payload/') and n.endswith('.app/Info.plist') and n.count('/') == 2:
+            app = n[:-len('Info.plist')]
+            break
+    if not app:
+        print('{}')
+        sys.exit(0)
+    info = plistlib.loads(z.read(app + 'Info.plist'))
+    for k in ['CFBundleIdentifier', 'CFBundleShortVersionString', 'CFBundleVersion',
+              'CFBundleDisplayName', 'CFBundleName', 'MinimumOSVersion']:
+        v = info.get(k)
+        if v is not None:
+            out[k] = v
+    out['app'] = app.split('/')[1]
+    cands = [n for n in names if n.startswith(app + 'AppIcon') and n.lower().endswith('.png')]
+    cands.sort(key=lambda n: z.getinfo(n).file_size, reverse=True)
+    if cands and icon_out:
+        open(icon_out, 'wb').write(z.read(cands[0]))
+        out['icon'] = True
+    print(json.dumps(out, default=str))
+except Exception:
+    print('{}')
+`;
+
+async function ipaMetaWithIcon(ipaPath, iconPath) {
+  const r = await run('python3', ['-c', IPA_META_PY, ipaPath, iconPath], 60000);
+  try {
+    return JSON.parse(r.out.trim() || '{}');
+  } catch (e) {
+    return {};
+  }
+}
+
 // ------------------------------------------------------------ 路由
 
 const server = http.createServer(async (req, res) => {
@@ -704,12 +819,76 @@ const server = http.createServer(async (req, res) => {
     // ---- 安装链路必须公开：iOS 的 installd 自己去取 manifest 和 ipa，
     //      不会带上 App / Safari 的 cookie，带上登录态它就只能拿到 401。
     //      安全性靠 id 本身的随机性（16 位 hex），不靠 cookie。
-    const otaPath = p.startsWith('/manifest/') || p.startsWith('/dl/') || p.startsWith('/i/');
+    // 软件源的 JSON、图标、下载，都靠解锁码保护，不需要登录态
+    const pubPath = p.startsWith('/manifest/') || p.startsWith('/dl/') || p.startsWith('/i/')
+      || p === '/repo.json' || p === '/admin'
+      || p.startsWith('/repo/icon/') || p.startsWith('/repo/dl/');
 
     // ---- 以下都要登录
-    if (!otaPath && !authed(req)) {
+    if (!pubPath && !authed(req)) {
       if (p.startsWith('/api/')) return sendJson(res, 401, { error: '请先登录' });
       return sendJson(res, 404, { error: '没有这个页面' });
+    }
+
+    // ---- 软件源：管理页面
+    if (req.method === 'GET' && p === '/admin') {
+      const html = fs.readFileSync(path.join(PUBLIC, 'repo.html'));
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': html.length, 'Cache-Control': 'no-store' });
+      res.end(html);
+      return;
+    }
+
+    // ---- 软件源：给 App 抓的 JSON
+    if (req.method === 'GET' && p === '/repo.json') {
+      const body = Buffer.from(JSON.stringify(repoJsonPayload()));
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(body);
+      return;
+    }
+
+    // ---- 软件源：图标
+    if (req.method === 'GET' && p.startsWith('/repo/icon/')) {
+      const id = p.slice('/repo/icon/'.length).replace(/\.png$/i, '');
+      if (!/^[0-9a-f]{8,32}$/.test(id)) return sendJson(res, 404, { error: '没有图标' });
+      const f = path.join(REPO_DIR, id + '.png');
+      if (!fs.existsSync(f)) return sendJson(res, 404, { error: '没有图标' });
+      const b = fs.readFileSync(f);
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': b.length, 'Cache-Control': 'max-age=600' });
+      res.end(b);
+      return;
+    }
+
+    // ---- 软件源：下载 ipa，需要解锁码的会校验并计数
+    if (req.method === 'GET' && p.startsWith('/repo/dl/')) {
+      const id = p.slice('/repo/dl/'.length).replace(/\.ipa$/i, '');
+      const app = repoAppFind(id);
+      if (!app) return sendJson(res, 404, { error: '没有这个应用' });
+      if (app.requireCode) {
+        const c = findCode(url.searchParams.get('code') || '');
+        const chk = codeUsable(c);
+        if (!chk.ok) return sendJson(res, 403, { error: chk.why });
+        if (c.maxDownloads > 0) {
+          c.downloads = (c.downloads || 0) + 1;
+          save();
+        }
+      }
+      if (!fs.existsSync(app.file)) return sendJson(res, 404, { error: '文件不见了，重新传一次' });
+      app.downloads = (app.downloads || 0) + 1;
+      save();
+      const stat = fs.statSync(app.file);
+      const outName = app.id + '.ipa';
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': stat.size,
+        'Content-Disposition': "attachment; filename=\"" + outName + "\"",
+        'Cache-Control': 'no-store',
+      });
+      fs.createReadStream(app.file).pipe(res);
+      return;
     }
 
     if (req.method === 'GET' && p === '/api/state') {
@@ -746,6 +925,160 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // ---- 软件源：后台状态
+    if (req.method === 'GET' && p === '/api/repo/state') {
+      const r = repo();
+      return sendJson(res, 200, {
+        ok: true,
+        name: r.name || '盘古源',
+        url: PUBLIC_BASE + '/repo.json',
+        adminUrl: PUBLIC_BASE + '/admin',
+        apps: r.apps.map((a) => ({
+          id: a.id,
+          name: a.name,
+          bundleId: a.bundleId || '',
+          version: a.version || '',
+          subtitle: a.subtitle || '',
+          size: a.size || 0,
+          sizeText: fmtSize(a.size || 0),
+          requireCode: !!a.requireCode,
+          hasIcon: !!a.hasIcon,
+          createdAt: a.createdAt || 0,
+          downloads: a.downloads || 0,
+          iconURL: a.hasIcon ? PUBLIC_BASE + '/repo/icon/' + a.id + '.png' : '',
+        })),
+        codes: r.codes.map((c) => ({
+          code: c.code,
+          text: groupCode(c.code),
+          note: c.note || '',
+          downloads: c.downloads || 0,
+          maxDownloads: c.maxDownloads || 0,
+          enabled: c.enabled !== false,
+          createdAt: c.createdAt || 0,
+        })),
+      });
+    }
+
+    // ---- 软件源：改源名字
+    if (req.method === 'POST' && p === '/api/repo/name') {
+      const body = await readJson(req);
+      const name = String(body.name || '').trim().slice(0, 40);
+      if (!name) return sendJson(res, 400, { error: '名字不能空' });
+      repo().name = name;
+      save();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- 软件源：上传 ipa
+    if (req.method === 'POST' && p === '/api/repo/upload') {
+      const fileName = String(url.searchParams.get('name') || 'app.ipa');
+      if (!/\.ipa$/i.test(fileName)) return sendJson(res, 400, { error: '只收 .ipa 文件' });
+      const raw = await readRaw(req, MAX_UP);
+      if (!raw.length) return sendJson(res, 400, { error: '没有收到文件' });
+      const id = uid();
+      const target = path.join(REPO_DIR, id + '.ipa');
+      fs.writeFileSync(target, raw);
+      const iconFile = path.join(REPO_DIR, id + '.png');
+      const meta = await ipaMetaWithIcon(target, iconFile);
+      const rec = {
+        id,
+        name: String(url.searchParams.get('appName') || '').trim().slice(0, 60)
+          || meta.CFBundleDisplayName || meta.CFBundleName || fileName.replace(/\.ipa$/i, ''),
+        bundleId: String(url.searchParams.get('bundleId') || '').trim().slice(0, 155)
+          || meta.CFBundleIdentifier || '',
+        version: String(url.searchParams.get('version') || '').trim().slice(0, 24)
+          || meta.CFBundleShortVersionString || '1.0',
+        subtitle: String(url.searchParams.get('subtitle') || '').trim().slice(0, 60),
+        size: raw.length,
+        file: target,
+        hasIcon: fs.existsSync(iconFile),
+        requireCode: url.searchParams.get('requireCode') === '1',
+        createdAt: now(),
+        downloads: 0,
+      };
+      repo().apps.unshift(rec);
+      save();
+      return sendJson(res, 200, { ok: true, id, info: meta });
+    }
+
+    // ---- 软件源：改某个 App 的信息
+    if (req.method === 'POST' && p.startsWith('/api/repo/app/')) {
+      const id = p.slice('/api/repo/app/'.length);
+      const app = repoAppFind(id);
+      if (!app) return sendJson(res, 404, { error: '没有这个应用' });
+      const body = await readJson(req);
+      if (typeof body.name === 'string' && body.name.trim()) app.name = body.name.trim().slice(0, 60);
+      if (typeof body.version === 'string') app.version = body.version.trim().slice(0, 24);
+      if (typeof body.bundleId === 'string') app.bundleId = body.bundleId.trim().slice(0, 155);
+      if (typeof body.subtitle === 'string') app.subtitle = body.subtitle.trim().slice(0, 60);
+      if (typeof body.requireCode === 'boolean') app.requireCode = body.requireCode;
+      save();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- 软件源：删 App
+    if (req.method === 'DELETE' && p.startsWith('/api/repo/app/')) {
+      const id = p.slice('/api/repo/app/'.length);
+      const r = repo();
+      const idx = r.apps.findIndex((a) => a.id === id);
+      if (idx < 0) return sendJson(res, 404, { error: '没有这个应用' });
+      const gone = r.apps[idx];
+      [gone.file, path.join(REPO_DIR, gone.id + '.png')].forEach((f) => {
+        if (f) { try { fs.unlinkSync(f); } catch (e) { /* 忽略 */ } }
+      });
+      r.apps.splice(idx, 1);
+      save();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ---- 软件源：生成解锁码
+    if (req.method === 'POST' && p === '/api/repo/codes') {
+      const body = await readJson(req);
+      const count = Math.max(1, Math.min(100, Number(body.count) || 1));
+      const maxDownloads = Math.max(0, Math.min(999999, Number(body.maxDownloads) || 0));
+      const note = String(body.note || '').trim().slice(0, 40);
+      const made = [];
+      for (let i = 0; i < count; i++) {
+        let code = newCode(12);
+        while (repo().codes.some((c) => c.code === code)) code = newCode(12);
+        const rec = {
+          code,
+          note,
+          downloads: 0,
+          maxDownloads,
+          enabled: true,
+          createdAt: now(),
+        };
+        repo().codes.unshift(rec);
+        made.push({ code, text: groupCode(code) });
+      }
+      save();
+      return sendJson(res, 200, { ok: true, codes: made });
+    }
+
+    // ---- 软件源：停用 / 启用 / 删除解锁码
+    if (req.method === 'POST' && p.startsWith('/api/repo/code/')) {
+      const rest = p.slice('/api/repo/code/'.length);
+      const code = normCode(rest.replace(/\/.*$/, ''));
+      const c = repo().codes.find((x) => x.code === code);
+      if (!c) return sendJson(res, 404, { error: '没有这个解锁码' });
+      const body = await readJson(req);
+      if (typeof body.enabled === 'boolean') c.enabled = body.enabled;
+      if (typeof body.maxDownloads === 'number') c.maxDownloads = Math.max(0, body.maxDownloads);
+      save();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'DELETE' && p.startsWith('/api/repo/code/')) {
+      const code = normCode(p.slice('/api/repo/code/'.length));
+      const r = repo();
+      const idx = r.codes.findIndex((x) => x.code === code);
+      if (idx < 0) return sendJson(res, 404, { error: '没有这个解锁码' });
+      r.codes.splice(idx, 1);
+      save();
+      return sendJson(res, 200, { ok: true });
+    }
+
     // ---- 上传证书
     if (req.method === 'POST' && p === '/api/cert') {
       const body = await readJson(req);
@@ -780,28 +1113,43 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 400, { error: '要同时传 p12 和描述文件' });
     }
 
-    // ---- 上传 IPA（原始二进制）
+    // ---- 上传 IPA：这个页面只签「盘古签名」本身，不接受其他 App
     if (req.method === 'POST' && p === '/api/upload') {
-      const name = String(url.searchParams.get('name') || 'app.ipa');
-      if (!/\.ipa$/i.test(name)) return sendJson(res, 400, { error: '只收 .ipa 文件' });
-      const raw = await readRaw(req, MAX_UP);
-      if (!raw.length) return sendJson(res, 400, { error: '没有收到文件' });
+      return sendJson(res, 403, {
+        error: '这个页面只用来给「盘古签名」本身签名安装，不接受上传其他 App。要签别的 App，请用盘古签名 App。',
+      });
+    }
+
+    // ---- 一键签「盘古签名」本体：服务器上准备好 builtin/PanguSign.ipa
+    if (req.method === 'POST' && p === '/api/signself') {
+      if (!cfg.hasP12 || !cfg.hasProfile) return sendJson(res, 400, { error: '先把证书和描述文件传上来' });
+      if (!zsignPresent()) return sendJson(res, 400, { error: '服务器上没找到 zsign，先跑一遍安装脚本' });
+
+      const builtin = path.join(__dirname, 'builtin', 'PanguSign.ipa');
+      if (!fs.existsSync(builtin)) return sendJson(res, 500, { error: '服务器上还没放盘古签名本体（builtin/PanguSign.ipa）' });
+
+      const reuse = cfg.files.find((f) => f.builtin && f.status === 'done' && f.signedPath && fs.existsSync(f.signedPath));
+      if (reuse) return sendJson(res, 200, { ok: true, id: reuse.id, reuse: true });
+
       const id = uid();
       const target = path.join(FILES, id + '.ipa');
-      fs.writeFileSync(target, raw);
+      fs.copyFileSync(builtin, target);
       const record = {
         id,
-        name: name.replace(/[\\/]/g, '_').slice(0, 120),
-        size: raw.length,
+        name: 'PanguSign.ipa',
+        size: fs.statSync(target).size,
         path: target,
         status: 'uploaded',
         createdAt: now(),
+        builtin: true,
       };
       addFile(record);
       const info = await ipaInfo(target);
       record.info = info;
       save();
-      return sendJson(res, 200, { ok: true, id, info });
+      const opts = await readSignOpts(req, record);
+      const job = startSign(record, opts);
+      return sendJson(res, 200, { ok: true, id, jobId: job.id });
     }
 
     // ---- 签名
@@ -818,47 +1166,9 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, jobId: job.id });
     }
 
-    // ---- 从软件源地址直接下包再签（大包不用先下到手机上）
+    // ---- 从地址下包再签：同样关掉，只签盘古签名本身
     if (req.method === 'POST' && p === '/api/signurl') {
-      const body = await readJson(req);
-      const src = String(body.url || '').trim();
-      if (!/^https?:\/\//i.test(src)) return sendJson(res, 400, { error: '下载地址要以 http:// 或 https:// 开头' });
-      if (!cfg.hasP12 || !cfg.hasProfile) return sendJson(res, 400, { error: '先把证书和描述文件传上来' });
-      if (!zsignPresent()) return sendJson(res, 400, { error: '服务器上没找到 zsign，先跑一遍安装脚本' });
-      const id = uid();
-      const target = path.join(FILES, id + '.ipa');
-      const guess = String(body.fileName || '').trim() || decodeURIComponent(src.split('/').pop() || 'app.ipa');
-      const record = {
-        id,
-        name: (/\.ipa$/i.test(guess) ? guess : guess + '.ipa').replace(/[\\/]/g, '_').slice(0, 120),
-        size: 0,
-        path: target,
-        status: 'downloading',
-        progress: 0,
-        createdAt: now(),
-        fromUrl: src,
-      };
-      const opts = await readSignOpts(req, record, body);
-      addFile(record);
-      fetchToFile(src, target, (got, total) => {
-        record.size = got;
-        record.progress = total ? Math.min(99, Math.round(got / total * 100)) : 0;
-      }).then(async (r) => {
-        record.size = r.size;
-        record.progress = 100;
-        const info = await ipaInfo(target);
-        record.info = info;
-        if (!opts.name && info.CFBundleDisplayName) record.info.CFBundleDisplayName = info.CFBundleDisplayName;
-        record.status = 'uploaded';
-        save();
-        startSign(record, opts);
-      }).catch((e) => {
-        record.status = 'failed';
-        record.error = e.message || '下载失败';
-        try { fs.unlinkSync(target); } catch (x) { /* 忽略 */ }
-        save();
-      });
-      return sendJson(res, 200, { ok: true, id, status: 'downloading' });
+      return sendJson(res, 403, { error: '这个页面只用来给「盘古签名」本身签名安装，不接受其他 App 的地址。' });
     }
 
     if (req.method === 'GET' && p.startsWith('/api/jobs/')) {

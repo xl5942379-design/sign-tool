@@ -104,7 +104,10 @@
       <div class="brand-sm">盘古签名</div>
       <div class="sub">自用 · 只在你的服务器上算</div>
     </div>
-    <button id="logoutBtn" class="ghost sm">退出</button>
+    <div class="row" style="gap:8px">
+      <a class="ghost sm" href="/admin" target="_blank" style="text-decoration:none;display:inline-block">软件源</a>
+      <button id="logoutBtn" class="ghost sm">退出</button>
+    </div>
   </div>
 
   <div id="banners"></div>
@@ -132,16 +135,15 @@
     </div>
   </div>
 
-  <!-- 上传 -->
+  <!-- 签名盘古签名本体 -->
   <div class="card">
     <div class="row">
-      <div class="title">签名</div>
-      <div class="sub">单个 IPA 最大 800 MB</div>
+      <div class="title">盘古签名</div>
+      <div id="selfState" class="chip gray">待签名</div>
     </div>
-    <div style="margin-top:10px"><input id="ipafile" type="file" accept=".ipa"></div>
-    <div class="bar"><i id="upBar"></i></div>
-    <div id="upText" class="sub" style="margin-top:6px">选一个 IPA，传上来就能签。</div>
-    <div style="margin-top:10px"><button id="upBtn" class="btn">上传并签名</button></div>
+    <div class="sub" style="margin-top:8px">这个页面只给「盘古签名」本身签名安装，不接受上传其他 App。</div>
+    <div style="margin-top:12px"><button id="selfBtn" class="btn">用当前证书签名并安装</button></div>
+    <div id="selfMsg" class="sub" style="margin-top:8px"></div>
   </div>
 
   <!-- 文件 -->
@@ -327,50 +329,28 @@
     });
   };
 
-  // ---------------------------------------------------------- 上传 + 签名
-
-  $('upBtn').onclick = function () {
-    var f = $('ipafile').files && $('ipafile').files[0];
-    if (!f) return alert('先选一个 IPA 文件');
-    if (!/\.ipa$/i.test(f.name)) return alert('要选 .ipa 文件');
-    if (!state || !state.cert.hasP12) return alert('先把证书传上来');
-
-    var btn = $('upBtn');
+  // ---------------------------------------------------------- 签名盘古签名本体
+  $('selfBtn').onclick = function () {
+    if (!state || !state.cert.hasP12 || !state.cert.hasProfile) return alert('先把证书和描述文件传上来');
+    var btn = $('selfBtn');
     btn.disabled = true;
-    $('upBar').style.width = '0%';
-
-    var xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/upload?name=' + encodeURIComponent(f.name));
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.upload.onprogress = function (e) {
-      if (!e.lengthComputable) return;
-      var pct = Math.round(e.loaded / e.total * 100);
-      $('upBar').style.width = pct + '%';
-      $('upText').textContent = '上传中 ' + pct + '% · ' + (e.loaded / 1048576).toFixed(1) + ' / ' + (e.total / 1048576).toFixed(1) + ' MB';
-    };
-    xhr.onload = function () {
-      var d = {};
-      try { d = JSON.parse(xhr.responseText); } catch (err) {}
-      if (xhr.status >= 400) {
+    $('selfMsg').textContent = '正在签名，稍等…';
+    api('/api/signself', { method: 'POST', json: {} }).then(function (r) {
+      if (r.reuse) {
+        $('selfMsg').textContent = '已经签好了，下面列表里点「安装」即可。';
         btn.disabled = false;
-        $('upText').textContent = '上传失败：' + (d.error || xhr.status);
+        loadState();
         return;
       }
-      $('upBar').style.width = '100%';
-      $('upText').textContent = '上传完成，开始签名…';
-      $('ipafile').value = '';
-      startSign(d.id, function () {
+      startSign(r.id, function () {
         btn.disabled = false;
-        $('upText').textContent = '选一个 IPA，传上来就能签。';
-        $('upBar').style.width = '0%';
+        $('selfMsg').textContent = '签好了，下面列表里点「安装」。';
         loadState();
       });
-    };
-    xhr.onerror = function () {
+    }).catch(function (e) {
       btn.disabled = false;
-      $('upText').textContent = '上传失败，检查网络再试';
-    };
-    xhr.send(f);
+      $('selfMsg').textContent = e.message || '签名失败';
+    });
   };
 
   function startSign(id, done) {
