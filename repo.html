@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>盘古源 · 后台</title>
+<title>盘古签官方源 · 后台</title>
 <style>
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   body{margin:0;background:#0b0a09;color:#f2ede3;
@@ -47,7 +47,7 @@
 </style>
 </head>
 <body>
-<div class="brand">盘古源</div>
+<div class="brand">盘古签官方源</div>
 <div class="sub">签名工具里的软件源 · 上传 App，发解锁码</div>
 
 <div class="card">
@@ -95,7 +95,7 @@
   <input type="text" id="codeNote" placeholder="备注">
   <button class="btn" onclick="makeCodes()">生成解锁码</button>
   <div id="codes"><div class="empty">加载中…</div></div>
-  <div class="hint">解锁码填一次就能下载源里所有需要码的 App；次数用完就失效。</div>
+  <div class="hint">一个解锁码第一次用就绑到那台手机（设备 UDID），同一台手机以后不用再填；换手机得给新码。绑错了点「解绑」就能重新绑。</div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -174,11 +174,28 @@ function renderCodes(codes) {
       <div class="grow">
         <div class="code">${c.text}</div>
         <div class="meta">${c.note ? esc(c.note) + ' · ' : ''}已用 ${c.downloads}${c.maxDownloads ? ' / ' + c.maxDownloads : ' · 不限次'}${c.enabled ? '' : ' · 已停用'}</div>
+        <div class="meta">${c.udid ? '已绑定设备 · ' + esc(shortUdid(c.udid)) : '还没绑定设备（谁先填就绑谁）'}</div>
       </div>
       <button class="mini" onclick="copyCode('${c.text}')">复制</button>
+      ${c.udid ? `<button class="mini" onclick="unbind('${c.code}')">解绑</button>` : ''}
       <button class="mini" onclick="toggleEnabled('${c.code}', ${!c.enabled})">${c.enabled ? '停用' : '启用'}</button>
       <button class="mini danger" onclick="delCode('${c.code}')">删</button>
     </div>`).join('');
+}
+
+function shortUdid(s) {
+  const t = String(s || '');
+  if (t.length <= 12) return t;
+  return t.slice(0, 8) + '…' + t.slice(-4);
+}
+
+async function unbind(code) {
+  if (!confirm('解绑这个设备？解绑后任何手机都能用这个码重新绑定。')) return;
+  try {
+    await api('/api/repo/code/' + code + '/unbind', { method: 'POST' });
+    toast('已解绑');
+    load();
+  } catch (e) { toast(e.message); }
 }
 
 function esc(s) {

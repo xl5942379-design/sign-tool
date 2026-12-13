@@ -651,6 +651,11 @@ function normCode(s) {
   return String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
+// 设备标识：App 传上来的是 identifierForVendor 那种带横杠的串，只留安全字符
+function normUdid(s) {
+  return String(s || '').replace(/[^0-9A-Za-z-]/g, '').slice(0, 64);
+}
+
 function findCode(text) {
   const n = normCode(text);
   if (!n) return null;
@@ -679,6 +684,7 @@ function repoJsonPayload() {
     identifier: 'com.pangu.repo',
     subtitle: '盘古签名 · 私有源',
     apps: r.apps.map((a) => ({
+      appId: a.id,
       name: a.name,
       bundleIdentifier: a.bundleId || '',
       version: a.version || '1.0',
@@ -827,7 +833,7 @@ const server = http.createServer(async (req, res) => {
     //      安全性靠 id 本身的随机性（16 位 hex），不靠 cookie。
     // 软件源的 JSON、图标、下载，都靠解锁码保护，不需要登录态
     const pubPath = p.startsWith('/manifest/') || p.startsWith('/dl/') || p.startsWith('/i/')
-      || p === '/repo.json' || p === '/admin'
+      || p === '/repo.json' || p === '/admin' || p === '/api/repo/unlock'
       || p.startsWith('/repo/icon/') || p.startsWith('/repo/dl/');
 
     // ---- 以下都要登录
@@ -837,7 +843,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---- 软件源后台的接口只属于官方账号 admin，普通账号调不了
-    if (p.startsWith('/api/repo/')) {
+    //      （/api/repo/unlock 除外：它靠解锁码本身把关，谁都能来换下载地址）
+    if (p.startsWith('/api/repo/') && p !== '/api/repo/unlock') {
       const u = authedUser(req);
       if (!u || String(u.name).toLowerCase() !== ADMIN_NAME) {
         return sendJson(res, 403, { error: '只有官方账号 ' + ADMIN_NAME + ' 能管理软件源' });
@@ -924,6 +931,35 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // ---- 软件源：用解锁码换下载地址
+    //      码第一次用就绑到这台设备，以后同一台直接放行；换手机必须换码。
+    if (req.method === 'POST' && p === '/api/repo/unlock') {
+      const body = await readJson(req);
+      const app = repoAppFind(String(body.appId || ''));
+      if (!app) return sendJson(res, 404, { error: '源里没有这个 App' });
+      if (!app.requireCode) {
+        return sendJson(res, 200, { ok: true, downloadURL: PUBLIC_BASE + '/repo/dl/' + app.id + '.ipa' });
+      }
+      const c = findCode(body.code);
+      const chk = codeUsable(c);
+      if (!chk.ok) return sendJson(res, 403, { error: chk.why });
+      const udid = normUdid(body.udid);
+      if (!udid) return sendJson(res, 400, { error: '没拿到这台手机的设备标识，重开一次 App 再试' });
+      if (c.udid && c.udid !== udid) {
+        return sendJson(res, 403, { error: '这个解锁码已经绑定在别的手机上了，找作者要一个新码' });
+      }
+      if (!c.udid) {
+        c.udid = udid;
+        c.boundAt = now();
+        save();
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        bound: true,
+        downloadURL: PUBLIC_BASE + '/repo/dl/' + app.id + '.ipa?code=' + encodeURIComponent(c.code),
+      });
+    }
+
     if (req.method === 'GET' && p === '/api/state') {
       const zOk = zsignPresent();
       let zVersion = '';
@@ -988,6 +1024,8 @@ const server = http.createServer(async (req, res) => {
           maxDownloads: c.maxDownloads || 0,
           enabled: c.enabled !== false,
           createdAt: c.createdAt || 0,
+          udid: c.udid || '',
+          boundAt: c.boundAt || 0,
         })),
       });
     }
@@ -1089,12 +1127,18 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, codes: made });
     }
 
-    // ---- 软件源：停用 / 启用 / 删除解锁码
+    // ---- 软件源：停用 / 启用 / 解绑设备 / 删除解锁码
     if (req.method === 'POST' && p.startsWith('/api/repo/code/')) {
       const rest = p.slice('/api/repo/code/'.length);
       const code = normCode(rest.replace(/\/.*$/, ''));
       const c = repo().codes.find((x) => x.code === code);
       if (!c) return sendJson(res, 404, { error: '没有这个解锁码' });
+      if (/\/unbind$/.test(rest)) {
+        c.udid = '';
+        c.boundAt = 0;
+        save();
+        return sendJson(res, 200, { ok: true });
+      }
       const body = await readJson(req);
       if (typeof body.enabled === 'boolean') c.enabled = body.enabled;
       if (typeof body.maxDownloads === 'number') c.maxDownloads = Math.max(0, body.maxDownloads);
