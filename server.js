@@ -698,6 +698,42 @@ function repoJsonPayload() {
   };
 }
 
+// 全能签那一份：要解锁的 App 的下载地址换成 nsk-sign://web?url=解锁页
+function repoNskPayload() {
+  const r = repo();
+  const base = PUBLIC_BASE;
+  return {
+    name: r.name || REPO_NAME,
+    identifier: 'com.pangu.repo.nsk',
+    subtitle: '盘古签名 · 官方源',
+    apps: r.apps.map((a) => {
+      const direct = base + '/repo/dl/' + a.id + '.ipa';
+      const link = a.requireCode
+        ? 'nsk-sign://web?url=' + encodeURIComponent(base + '/u/' + a.id)
+        : direct;
+      const created = a.createdAt || Math.floor(Date.now() / 1000);
+      return {
+        name: a.name,
+        bundleIdentifier: a.bundleId || '',
+        version: a.version || '1.0',
+        size: a.size || 0,
+        iconURL: a.hasIcon ? base + '/repo/icon/' + a.id + '.png' : '',
+        downloadURL: link,
+        developerName: r.name || REPO_NAME,
+        subtitle: a.requireCode ? '需解锁码' : (a.subtitle || ''),
+        localizedDescription: a.subtitle || '',
+        versions: [{
+          version: a.version || '1.0',
+          date: new Date(created * 1000).toISOString(),
+          size: a.size || 0,
+          downloadURL: link,
+          localizedDescription: a.subtitle || '',
+        }],
+      };
+    }),
+  };
+}
+
 // 读包信息，顺手把 App 图标抠出来存成 png
 const IPA_META_PY = `
 import sys, zipfile, plistlib, json
@@ -833,7 +869,8 @@ const server = http.createServer(async (req, res) => {
     //      安全性靠 id 本身的随机性（16 位 hex），不靠 cookie。
     // 软件源的 JSON、图标、下载，都靠解锁码保护，不需要登录态
     const pubPath = p.startsWith('/manifest/') || p.startsWith('/dl/') || p.startsWith('/i/')
-      || p === '/repo.json' || p === '/admin' || p === '/api/repo/unlock'
+      || p === '/repo.json' || p === '/repo-nsk.json' || p === '/admin' || p === '/api/repo/unlock'
+      || p.startsWith('/u/')
       || p.startsWith('/repo/icon/') || p.startsWith('/repo/dl/');
 
     // ---- 以下都要登录
@@ -887,6 +924,28 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'no-store',
       });
       res.end(body);
+      return;
+    }
+
+    // ---- 软件源：全能签用的那一份
+    //      全能签的按钮文字改不了，所以需要解锁的 App 直接把下载地址换成
+    //      nsk-sign://web?url=…，在他 App 里点一下打开的就是我们的解锁页。
+    if (req.method === 'GET' && p === '/repo-nsk.json') {
+      const body = Buffer.from(JSON.stringify(repoNskPayload()));
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-store',
+      });
+      res.end(body);
+      return;
+    }
+
+    // ---- 解锁页（全能签内打开，输完码给下载）
+    if (req.method === 'GET' && p.startsWith('/u/')) {
+      const html = fs.readFileSync(path.join(PUBLIC, 'unlock.html'));
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': html.length, 'Cache-Control': 'no-store' });
+      res.end(html);
       return;
     }
 
@@ -1001,6 +1060,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         name: r.name || REPO_NAME,
         url: PUBLIC_BASE + '/repo.json',
+        nskUrl: PUBLIC_BASE + '/repo-nsk.json',
         adminUrl: PUBLIC_BASE + '/admin',
         apps: r.apps.map((a) => ({
           id: a.id,

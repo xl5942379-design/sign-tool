@@ -57,7 +57,14 @@
       <div class="code" id="srcUrl">—</div>
       <div class="meta">在「盘古签名」App → 软件源 → 添加这个地址</div>
     </div>
-    <button class="mini" onclick="copyUrl()">复制</button>
+    <button class="mini" onclick="copyUrl('srcUrl')">复制</button>
+  </div>
+  <div class="row">
+    <div class="grow">
+      <div class="code" id="nskUrl">—</div>
+      <div class="meta">在「全能签」→ 软件源 → 添加这个地址（需要解锁的 App 点开是解锁页）</div>
+    </div>
+    <button class="mini" onclick="copyUrl('nskUrl')">复制</button>
   </div>
   <div class="bar" id="bar"><i id="barIn"></i></div>
 </div>
@@ -110,8 +117,8 @@ function toast(msg) {
   setTimeout(() => t.classList.remove('show'), 2200);
 }
 
-function copyUrl() {
-  const v = $('srcUrl').textContent;
+function copyUrl(id) {
+  const v = $(id || 'srcUrl').textContent;
   if (!v || v === '—') return;
   navigator.clipboard.writeText(v).then(() => toast('已复制')).catch(() => toast(v));
 }
@@ -136,6 +143,7 @@ async function load() {
   try {
     const d = await api('/api/repo/state');
     $('srcUrl').textContent = d.url;
+    $('nskUrl').textContent = d.nskUrl || d.url;
     renderApps(d.apps);
     renderCodes(d.codes);
   } catch (e) {

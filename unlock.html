@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>盘古签官方源 · 解锁</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;background:#0b0a09;color:#f2ede3;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",system-ui,sans-serif;
+    padding:24px 18px 60px;min-height:100vh}
+  .brand{font-size:20px;font-weight:700;letter-spacing:3px;
+    background:linear-gradient(180deg,#e8c477,#a8823a);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{color:#8c8478;font-size:12px;margin-top:4px}
+  .card{background:#151310;border:1px solid #2a2620;border-radius:16px;padding:16px;margin-top:16px}
+  .app{display:flex;align-items:center;gap:12px}
+  .icon{width:56px;height:56px;border-radius:13px;background:#1c1915;flex:0 0 auto;object-fit:cover;
+    border:1px solid #2f2a23}
+  .name{font-size:16px;font-weight:600}
+  .meta{font-size:11px;color:#8c8478;margin-top:3px}
+  .title{font-size:14px;font-weight:600;margin-bottom:10px}
+  input{width:100%;padding:14px;border-radius:12px;border:1px solid #2f2a23;
+    background:#1c1915;color:#f2ede3;font-size:16px;outline:none;letter-spacing:2px}
+  input:focus{border-color:#c9a24d}
+  .btn{display:block;width:100%;margin-top:12px;padding:15px;border:0;border-radius:12px;
+    font-size:15px;font-weight:600;color:#191410;background:linear-gradient(180deg,#eccd8b,#c9a24d);
+    text-align:center;text-decoration:none}
+  .btn.ghost{background:#1c1915;color:#f2ede3;border:1px solid #2f2a23;font-weight:500}
+  .btn:disabled{opacity:.5}
+  .hint{font-size:11px;color:#8c8478;line-height:1.7;margin-top:10px}
+  .ok{color:#4db87a;font-size:13px;margin-top:10px}
+  .err{color:#d95a52;font-size:13px;margin-top:10px;min-height:18px}
+  .hide{display:none}
+</style>
+</head>
+<body>
+<div class="brand">盘古签官方源</div>
+<div class="sub">解锁后就能下载安装</div>
+
+<div class="card">
+  <div class="app">
+    <img class="icon" id="icon" alt="">
+    <div style="min-width:0">
+      <div class="name" id="appName">加载中…</div>
+      <div class="meta" id="appMeta"></div>
+    </div>
+  </div>
+</div>
+
+<div class="card" id="codeCard">
+  <div class="title">输入解锁码</div>
+  <input id="code" type="text" placeholder="比如 4H7G-9RYB-YT9Z"
+         autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false">
+  <button class="btn" id="unlockBtn">解锁</button>
+  <div class="err" id="err"></div>
+  <div class="hint">一个解锁码只能绑一台手机。这台手机绑过以后，下这个源的 App 不用再填；换手机要找作者要新码。</div>
+</div>
+
+<div class="card hide" id="doneCard">
+  <div class="title">已解锁</div>
+  <div class="ok" id="okText">这台手机可以用这个 App 了</div>
+  <a class="btn" id="nskBtn" href="#">用全能签下载并导入</a>
+  <a class="btn ghost" id="dlBtn" href="#">下载 IPA</a>
+  <button class="btn ghost" id="copyBtn">复制下载地址</button>
+  <div class="hint">全能签里点上面那个会直接下载并导入；导入后就可以签名安装了。</div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const appId = decodeURIComponent(location.pathname.split('/').filter(Boolean).pop() || '');
+let app = null;
+let ipaURL = '';
+
+function udid() {
+  let v = localStorage.getItem('pangu.udid');
+  if (!v) {
+    v = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+      : String(Date.now()) + '-' + Math.random().toString(16).slice(2, 10);
+    localStorage.setItem('pangu.udid', v);
+  }
+  return v;
+}
+
+function fmtSize(n) {
+  n = Number(n) || 0;
+  if (n > 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+  if (n > 1024) return (n / 1024).toFixed(0) + ' KB';
+  return n > 0 ? n + ' B' : '';
+}
+
+function showDone(url) {
+  ipaURL = url;
+  $('codeCard').classList.add('hide');
+  $('doneCard').classList.remove('hide');
+  $('dlBtn').href = url;
+  $('nskBtn').href = 'nsk-sign://import?url=' + encodeURIComponent(url);
+}
+
+async function loadApp() {
+  try {
+    const r = await fetch('/repo.json', { cache: 'no-store' });
+    const d = await r.json();
+    app = (d.apps || []).find((a) => a.appId === appId) || null;
+  } catch (e) { app = null; }
+  if (!app) {
+    $('appName').textContent = '源里没有这个 App';
+    $('codeCard').classList.add('hide');
+    return;
+  }
+  $('appName').textContent = app.name || '';
+  const bits = [];
+  if (app.version) bits.push('v' + app.version);
+  if (app.size) bits.push(fmtSize(app.size));
+  bits.push(app.unlockRequired ? '需要解锁码' : '免费');
+  $('appMeta').textContent = bits.join(' · ');
+  if (app.iconURL) { $('icon').src = app.iconURL; } else { $('icon').style.display = 'none'; }
+
+  if (!app.unlockRequired) {
+    $('codeCard').classList.add('hide');
+    try {
+      const r = await fetch('/api/repo/unlock', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appId, code: '', udid: udid() }),
+      });
+      const j = await r.json();
+      if (j && j.downloadURL) showDone(j.downloadURL);
+    } catch (e) {}
+    return;
+  }
+  const saved = localStorage.getItem('pangu.code');
+  if (saved) doUnlock(saved, true);
+}
+
+async function doUnlock(code, silent) {
+  $('err').textContent = '';
+  $('unlockBtn').disabled = true;
+  if (!silent) $('unlockBtn').textContent = '解锁中…';
+  try {
+    const r = await fetch('/api/repo/unlock', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ appId, code, udid: udid() }),
+    });
+    const j = await r.json();
+    if (!r.ok || !j.downloadURL) {
+      if (silent) { localStorage.removeItem('pangu.code'); }
+      else { $('err').textContent = (j && j.error) || ('解锁失败 ' + r.status); }
+      return;
+    }
+    localStorage.setItem('pangu.code', code);
+    silent ? setTimeout(() => showDone(j.downloadURL), 300) : showDone(j.downloadURL);
+  } catch (e) {
+    if (!silent) $('err').textContent = '网络断了，再试一次';
+  } finally {
+    $('unlockBtn').disabled = false;
+    $('unlockBtn').textContent = '解锁';
+  }
+}
+
+$('unlockBtn').onclick = () => {
+  const code = $('code').value.trim();
+  if (!code) { $('err').textContent = '先填解锁码'; return; }
+  doUnlock(code, false);
+};
+
+$('copyBtn').onclick = () => {
+  navigator.clipboard.writeText(ipaURL)
+    .then(() => { $('copyBtn').textContent = '已复制'; setTimeout(() => $('copyBtn').textContent = '复制下载地址', 1600); })
+    .catch(() => { $('copyBtn').textContent = ipaURL; });
+};
+
+$('nskBtn').addEventListener('click', () => {
+  setTimeout(() => { $('nskBtn').textContent = '用全能签下载并导入'; }, 1200);
+});
+
+loadApp();
+</script>
+</body>
+</html>
