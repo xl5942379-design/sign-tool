@@ -32,6 +32,10 @@ const MAX_UP = Number(process.env.MAX_UPLOAD_MB || 800) * 1024 * 1024;
 // 服务器地址固定死，所有人都改不了。装到别人手机上也不会因为 Host 不同变成别的地址。
 const PUBLIC_BASE = (process.env.PUBLIC_BASE || 'https://pan.ipa888.top').replace(/\/+$/, '');
 
+// 软件源后台只有这个官方账号能进；软件源在 App 里显示的名字
+const ADMIN_NAME = 'admin';
+const REPO_NAME = '盘古签官方源';
+
 fs.mkdirSync(FILES, { recursive: true });
 fs.mkdirSync(CERTS, { recursive: true });
 fs.mkdirSync(REPO_DIR, { recursive: true });
@@ -625,7 +629,9 @@ function installHtml(req, file) {
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function repo() {
-  if (!cfg.repo || typeof cfg.repo !== 'object') cfg.repo = { name: '盘古源', apps: [], codes: [] };
+  if (!cfg.repo || typeof cfg.repo !== 'object') cfg.repo = { name: REPO_NAME, apps: [], codes: [] };
+  // 老版本存下来的默认名字，统一成官方源的名字
+  if (!cfg.repo.name || cfg.repo.name === '盘古源') cfg.repo.name = REPO_NAME;
   if (!Array.isArray(cfg.repo.apps)) cfg.repo.apps = [];
   if (!Array.isArray(cfg.repo.codes)) cfg.repo.codes = [];
   return cfg.repo;
@@ -669,7 +675,7 @@ function repoAppFind(id) {
 function repoJsonPayload() {
   const r = repo();
   return {
-    name: r.name || '盘古源',
+    name: r.name || REPO_NAME,
     identifier: 'com.pangu.repo',
     subtitle: '盘古签名 · 私有源',
     apps: r.apps.map((a) => ({
@@ -680,7 +686,7 @@ function repoJsonPayload() {
       iconURL: a.hasIcon ? PUBLIC_BASE + '/repo/icon/' + a.id + '.png' : '',
       downloadURL: PUBLIC_BASE + '/repo/dl/' + a.id + '.ipa',
       unlockRequired: !!a.requireCode,
-      developerName: r.name || '盘古源',
+      developerName: r.name || REPO_NAME,
       subtitle: a.subtitle || '',
     })),
   };
@@ -830,8 +836,35 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 404, { error: '没有这个页面' });
     }
 
-    // ---- 软件源：管理页面
+    // ---- 软件源后台的接口只属于官方账号 admin，普通账号调不了
+    if (p.startsWith('/api/repo/')) {
+      const u = authedUser(req);
+      if (!u || String(u.name).toLowerCase() !== ADMIN_NAME) {
+        return sendJson(res, 403, { error: '只有官方账号 ' + ADMIN_NAME + ' 能管理软件源' });
+      }
+    }
+
+    // ---- 软件源：管理页面（只有官方账号 admin 能进）
     if (req.method === 'GET' && p === '/admin') {
+      const u = authedUser(req);
+      if (!u) {
+        res.writeHead(302, { Location: '/' });
+        res.end();
+        return;
+      }
+      if (String(u.name).toLowerCase() !== ADMIN_NAME) {
+        const deny = Buffer.from('<!doctype html><meta charset="utf-8">'
+          + '<meta name="viewport" content="width=device-width,initial-scale=1">'
+          + '<title>没有权限</title>'
+          + '<body style="margin:0;background:#0b0b0d;color:#e8c888;'
+          + 'font:16px -apple-system,BlinkMacSystemFont,sans-serif;padding:56px 24px;text-align:center">'
+          + '软件源后台只有官方账号 ' + ADMIN_NAME + ' 能进入'
+          + '<div style="margin-top:18px;font-size:14px"><a href="/" style="color:#8a8a92">返回首页</a></div>'
+          + '</body>');
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': deny.length, 'Cache-Control': 'no-store' });
+        res.end(deny);
+        return;
+      }
       const html = fs.readFileSync(path.join(PUBLIC, 'repo.html'));
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': html.length, 'Cache-Control': 'no-store' });
       res.end(html);
@@ -930,7 +963,7 @@ const server = http.createServer(async (req, res) => {
       const r = repo();
       return sendJson(res, 200, {
         ok: true,
-        name: r.name || '盘古源',
+        name: r.name || REPO_NAME,
         url: PUBLIC_BASE + '/repo.json',
         adminUrl: PUBLIC_BASE + '/admin',
         apps: r.apps.map((a) => ({
